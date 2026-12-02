@@ -13,10 +13,20 @@ import subprocess
 import sys
 import tempfile
 
+def _real_home() -> str:
+    """True user home even when $HOME is redirected (cron, daemons, sandboxes)."""
+    try:
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:
+        return str(Path.home())
+
+
 DEFAULT_MODEL = "gemini-4-neon-high"
 DEFAULT_TIMEOUT = 600
 DEFAULT_AGY_BIN = "agy"
-DEFAULT_AGY_HOME = "/home/xingzeng"
+DEFAULT_AGY_HOME = os.environ.get("PAP_AGY_HOME") or _real_home()
 DEFAULT_SKILL_FILE = Path(__file__).resolve().parent.parent / "SKILL.md"
 REQUIRED_SECTION_PREFIXES = ("信息范围", "筛选与排序", "输出格式")
 FOOTER = "——回复条目主题，即可让 World Historian 开始长期追踪。"
