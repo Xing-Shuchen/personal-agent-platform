@@ -17,6 +17,7 @@ Codex should complete the local setup interactively. The tracked manifests ship 
 | `cadre-tracker` | Temporal cadre tenure graph, overlap inference, and shockwave alerts |
 | `compiler-news` | AI compiler and HPC news brief |
 | `intelligence` | High value changes tied to selected context |
+| `investment-specialist` | Cross-market research de-hydration, deterministic quant scans, and falsifiable thesis tracking |
 | `librarian` | Reading capture and provenance search |
 | `personal-historian` | Personal event cards and period summaries |
 | `red-team` | Adversarial review on request |
@@ -55,6 +56,8 @@ All runtime state and local activation settings belong under ignored `var/`. `.e
 Set per-job `delivery_target`, `delivery_channel`, and `delivery_account` in ignored `var/config/agents.yaml` under `agents.<agent>.jobs.<job-name>` for deployment-local routing. Each is an optional non-empty string overriding its global delivery default for immediate and deferred delivery. Tracked manifests must not carry account IDs.
 
 The World Historian database defaults to `var/world-historian/chronicle.sqlite`. The disabled snapshot job creates a local SQLite backup; it does not push to a remote destination. The Obsidian dashboard in `obsidian/world-historian-dashboard/` is optional.
+
+The Investment Specialist ledger defaults to `var/investment-specialist/ledger.sqlite` (or `${PAP_DATA_DIR}/investment-specialist/` when set); its watchlist, feeds, inbox, and snapshots all stay under that ignored directory. The optional online ingest stack (pdfplumber, pypdf, pypdfium2, feedparser, httpx — permissive licenses only) installs with `pip install -e '.[invest]'`; market quote backends (baostock/akshare/yfinance) are imported at runtime only when configured.
 
 ## Sharing this project
 

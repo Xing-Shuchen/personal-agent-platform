@@ -31,6 +31,7 @@ def test_validate_json_output():
     assert {d["name"] for d in data} == {
         "cadre-tracker", "serendipity", "intelligence", "red-team", "world-historian",
         "compiler-news", "wechat-archivist", "personal-historian", "librarian",
+        "investment-specialist",
     }
 
 

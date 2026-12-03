@@ -4,6 +4,7 @@ agents:
   cadre-tracker: {enabled: false}
   compiler-news: {enabled: false}
   intelligence: {enabled: false}
+  investment-specialist: {enabled: false}
   librarian: {enabled: false}
   personal-historian: {enabled: false}
   red-team: {enabled: false}

@@ -1,0 +1,107 @@
+apiVersion: pap/v1
+kind: Agent
+metadata:
+  name: investment-specialist
+  description: 跨市场（A股与美股）研报边际预期差拆解、确定性量价结构扫描与可证伪投资逻辑卡追踪专员。
+spec:
+  enabled: false  # 在本地忽略文件 var/config/agents.yaml 中按需开启
+  profile:
+    name: investment-specialist
+    source: profile
+  capabilities:
+    - web.search
+    - web.read
+    - local_state.write
+    - proactive_message.write
+  proactive:
+    enabled: true
+    class: ambient
+    desired_jobs:
+      - name: invest-inbox-scan
+        schedule: "*/10 * * * *"
+        timezone: Asia/Shanghai
+        skill: report-interrogator
+        args:
+          mode: inbox
+        attach_to_session: false
+        delivery: user-home
+        enabled: false
+
+      - name: invest-public-feeds
+        schedule: "15 8,12,18,22 * * *"
+        timezone: Asia/Shanghai
+        skill: report-interrogator
+        args:
+          mode: feeds
+        attach_to_session: false
+        delivery: user-home
+        enabled: false
+
+      - name: invest-cn-close-quant
+        # 设于 16:05，确保科创板/创业板 15:30 盘后固定价格交易及全口径换手率结算完毕
+        schedule: "5 16 * * 1-5"
+        timezone: Asia/Shanghai
+        skill: portfolio-doctor
+        args:
+          market: CN
+          mode: close_scan
+        attach_to_session: false
+        delivery: user-home
+        runner: command
+        command:
+          - .venv/bin/python
+          - agents/investment-specialist/runtime/cli.py
+          - close-scan
+          - --market
+          - CN
+        enabled: false
+
+      - name: invest-us-close-quant
+        schedule: "30 16 * * 1-5"
+        timezone: America/New_York
+        skill: portfolio-doctor
+        args:
+          market: US
+          mode: close_scan
+        attach_to_session: false
+        delivery: user-home
+        runner: command
+        command:
+          - .venv/bin/python
+          - agents/investment-specialist/runtime/cli.py
+          - close-scan
+          - --market
+          - US
+        enabled: false
+
+      - name: invest-weekly-thesis-review
+        schedule: "0 20 * * 0"
+        timezone: Asia/Shanghai
+        skill: thesis-weekly-review
+        args: {}
+        attach_to_session: true
+        delivery: user-home
+        enabled: false
+
+      - name: invest-ledger-snapshot
+        schedule: "30 3 * * *"
+        timezone: Asia/Shanghai
+        skill: portfolio-doctor
+        args: {}
+        attach_to_session: false
+        delivery: local
+        runner: command
+        command:
+          - .venv/bin/python
+          - agents/investment-specialist/runtime/cli.py
+          - snapshot
+        enabled: false
+  state:
+    private:
+      - ledger.sqlite
+      - watchlist.yaml
+      - feeds.yaml
+      - inbox
+      - pending
+      - archive
+      - snapshots

@@ -1,0 +1,29 @@
+# P0/P1 告警路由级别声明（不含任何私人账号 ID）。
+# 实际投递目标由 pap/gate.py 与本地环境（PAP_OPENCLAW_* / var/config/agents.yaml）决定。
+schema_version: 1
+
+agent: investment-specialist
+
+levels:
+  - level: P0
+    priority: 95                # 映射 pap.gate.decide(..., priority=95)
+    quiet_hours_override: true  # 穿透 [22:00, 08:00) 夜间静默窗
+    triggers:
+      - inbox 手动投递的新研报完成拆解
+      - holding 持仓触发 THESIS_STOP_BREACH
+      - 巨潮高优风险公告（立案 / 业绩预亏 / 大股东减持）
+  - level: P1
+    priority: 80                # 映射 pap.gate.decide(..., priority=80)
+    quiet_hours_override: false # 服从夜间免打扰窗口
+    triggers:
+      - holding / core 标的研报预期差 UPGRADE / DOWNGRADE / NARRATIVE_SHIFT
+      - 收盘扫描命中 VOL_BREAKOUT_UP / HIGH_VOL_STALL / RSI_BULL_DIV / RSI_BEAR_DIV
+      - 收盘扫描命中涨跌停 LIMIT_UP / LIMIT_DOWN
+
+suppressed_locally:
+  # 以下情形仅在 ledger.sqlite 落盘并写 paplog 事件，绝不调用 pap.gate.decide，
+  # 以免污染全局指数级拒绝退避计数器（4h -> 32h）。
+  - 常规无异动交易日
+  - delta_verdict = INLINE 的维持评级研报
+  - 3 个交易日冷却期内的重复技术信号
+  - 已被 pap.dismiss 永久屏蔽的标的或主题（THESIS_STOP_BREACH 硬风控除外）

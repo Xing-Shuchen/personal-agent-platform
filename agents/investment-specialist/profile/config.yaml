@@ -1,0 +1,50 @@
+# 默认技术参数、阈值与非敏感运行配置。
+# 私人持仓、自选股与汇率参考一律放在 var/investment-specialist/watchlist.yaml（不入库）。
+schema_version: 1
+
+quant:
+  lookback_days: 260          # 标准拉取窗口（约一年交易日）
+  min_bars: 60                # 少于此数量的 K 线序列拒绝出信号
+  ma_windows: [20, 50, 200]
+  atr_period: 14
+  rsi_period: 14
+  vol_zscore_window: 20
+  week_high_lookback: 252     # 52 周高点回撤窗口
+  rs_window: 20               # 相对基准超额收益窗口
+
+thresholds:
+  vol_breakout_pct: 4.0       # VOL_BREAKOUT_UP 当日涨幅下限 (%)
+  vol_breakout_z: 2.0         # VOL_BREAKOUT_UP 成交量 Z-Score 下限
+  stall_vol_z: 2.5            # HIGH_VOL_STALL 成交量 Z-Score 下限
+  stall_price_percentile: 85.0  # HIGH_VOL_STALL 近 60 日价格分位下限 (%)
+  stall_body_pct: 1.0         # HIGH_VOL_STALL 实体涨幅上限 (%)
+  stall_shadow_body_ratio: 2.0  # HIGH_VOL_STALL 上影线/实体倍数下限
+  rsi_div_points: 3.0         # RSI 背离最小点差
+  rsi_div_lookback: 60        # 背离前低/前高回溯窗口（交易日）
+  rs_threshold_pct: 8.0       # RS_LEADER / RS_LAGGARD 超额收益阈值 (%)
+
+consensus:
+  lookback_days: 180          # 同财年对齐的历史研报检索窗口
+  upgrade_pct: 10.0           # eps_delta_pct >= +10% -> UPGRADE
+  downgrade_pct: -10.0        # eps_delta_pct <= -10% -> DOWNGRADE
+  inline_band_pct: 5.0        # |eps_delta_pct| <= 5% 时进入叙事漂移核查
+  narrative_jaccard_floor: 0.30  # 综合 Jaccard < 0.30 -> NARRATIVE_SHIFT
+
+gate:
+  cooldown_trading_days: 3    # 同一技术信号本地冷却的交易日数
+  p0_priority: 95             # 穿透夜间静默窗
+  p1_priority: 80             # 服从夜间免打扰窗口
+
+pdf_ingest:
+  scanned_char_threshold: 80  # 前 3 页平均每页非空白字符数低于此值判定为扫描件
+  scanned_probe_pages: 3
+  ocr_dpi: 200
+  finance_table_keywords:
+    - "盈利预测"
+    - "资产负债"
+    - "毛利率"
+    - "EPS"
+    - "归母净利润"
+
+world_lookup:
+  timeout_seconds: 3.0        # 只读联邦查询 world-historian 的超时
