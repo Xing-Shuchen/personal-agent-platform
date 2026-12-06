@@ -54,7 +54,19 @@ def test_review_decision_is_source_linked_idempotent_and_does_not_promote(
         assert error.value.code == "REVISION_CONFLICT"
 
 
-def test_complete_review_reconciles_through_versioned_pipeline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("remote", [False, True])
+def test_complete_review_reconciles_through_versioned_pipeline(tmp_path: Path, monkeypatch, remote) -> None:
+    from agents.librarian.runtime import bookscan_adapter
+    from agents.librarian.runtime.bookscan_runner import BookscanRunner
+
+    isbn = "9780000000002"
+    version = f"bookscan-segment-v1:fixture:{isbn}:hash" if remote else "v2"
+    if remote:
+        bookscan_adapter.LOCAL_CONFIG.write_text(json.dumps({
+            "runner": {"mode": "ssh", "command": ["fixture-peer"]}}))
+        library_books = tmp_path / "source-books"
+        library_books.mkdir()
+        (library_books / f"{isbn}.epub").write_bytes(b"handled by fixture peer")
     image = io.BytesIO()
     Image.new("RGB", (1000, 1400), "white").save(image, "PNG")
 
@@ -95,7 +107,7 @@ def test_complete_review_reconciles_through_versioned_pipeline(tmp_path: Path) -
                               extractor_version="v1")
         with pytest.raises(LibrarianError) as error:
             process_capture(lib, "owner", capture, lambda _: observation(True),
-                            extractor_version="v2")
+                            extractor_version=version)
         assert error.value.code == "RECONCILIATION_REQUIRED"
         detail = pending_extractions(lib, "owner", capture)
         assert len(detail["proposed"]) == 2
@@ -131,14 +143,43 @@ def test_complete_review_reconciles_through_versioned_pipeline(tmp_path: Path) -
                                          for item in detail["current"]],
                     "replace_all_current": True}
         assert auto_reconcile_fully_reviewed(lib, "owner", capture) is None
+        if remote:
+            changed = False
+
+            def verify(_runner, path, queries, *, expected_sha256):
+                nonlocal changed
+                assert not lib.db.in_transaction
+                assert path.stem == isbn
+                assert queries[0]["kind"] == "printed_boundaries"
+                if not changed:
+                    assert queries[0]["texts"] == ["User confirmed sentence."]
+                    accepted = detail["proposed"][0]
+                    with Library(tmp_path) as concurrent:
+                        record_review_decision(concurrent, {
+                            "owner_id": "owner", "actor_id": "person",
+                            "source": {**approval["source"], "source_event_id": "updated-text"},
+                            "capture_id": capture, "pending_run_id": detail["pending_run_id"],
+                            "candidate_id": accepted["candidate_id"], "decision": "accept",
+                            "corrected_text": "Owner revised the confirmed sentence."})
+                    changed = True
+                else:
+                    assert queries[0]["texts"] == ["Owner revised the confirmed sentence."]
+                return [[True]]
+
+            monkeypatch.setattr(BookscanRunner, "epub_lookup", verify)
+            with pytest.raises(LibrarianError) as conflict:
+                finalize_review(lib, approval)
+            assert conflict.value.code == "REVISION_CONFLICT"
+            assert lib.get("owner", "ReadingTrace", old[0]["id"])["status"] == "active"
+
         result = finalize_review(lib, approval)
         assert (result["accepted"], result["rejected"]) == (1, 1)
         assert finalize_review(lib, approval) == result
         assert lib.get("owner", "ReadingTrace", old[0]["id"])["status"] == "superseded"
         new = lib.get("owner", "ReadingTrace", result["trace_refs"][0]["trace_id"])
         assert new["content"]["printed_text"] == {
-            "text": "User confirmed sentence.", "confidence": None,
-            "basis": "user_statement"}
+            "text": ("Owner revised the confirmed sentence." if remote else "User confirmed sentence."),
+            "confidence": None, "basis": "user_statement"}
         assert pending_extractions(lib, "owner")["pending"] == []
 
 

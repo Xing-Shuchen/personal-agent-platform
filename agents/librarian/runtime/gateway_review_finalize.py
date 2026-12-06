@@ -10,8 +10,10 @@ from pathlib import Path
 
 from rapidfuzz import fuzz
 
+from bookscan.epub_lookup import normalized as normalize_epub_text
+
 from .gateway_review import pending_extractions
-from bookscan.epub import EpubIndex, normalized as normalize_epub_text
+from .bookscan_adapter import epub_queries
 from .pipeline import reconcile_extraction
 from .store import Library, LibrarianError
 from .gateway_errors import write_error
@@ -33,9 +35,11 @@ def _verify_printed_boundaries(lib: Library, owner: str, run: dict,
               enumerate(raw.get("groups", []))}
     isbn = re.search(r"^bookscan-segment-v1:[^:]+:(\d{13}):", run["extractor_version"])
     epub_path = lib.root / "source-books" / f"{isbn.group(1)}.epub" if isbn else None
-    groundtruth = EpubIndex(epub_path) if epub_path and epub_path.is_file() else None
+    printed = []
+
     def compact(value: str) -> str:
         return normalize_epub_text(value)[0]
+
     for item in proposed:
         candidate = item["candidate_id"]
         if candidate not in accepted:
@@ -59,10 +63,30 @@ def _verify_printed_boundaries(lib: Library, owner: str, run: dict,
                                   normalized == compact(marked[0].get("text_effective", "")))
             if not accepted_expansion and fuzz.partial_ratio(normalized, photographed) < 60:
                 raise LibrarianError("RECONCILIATION_REQUIRED", "text boundary absent from photo OCR")
-        if groundtruth and not any(
-                candidate["similarity"] >= .95 and candidate["query_coverage"] >= .95
-                for candidate in groundtruth.candidates(text)):
+        printed.append(text)
+    if printed and epub_path:
+        epub = raw.get("run", {}).get("epub") or {}
+        try:
+            results, = epub_queries(epub_path, [{"kind": "printed_boundaries", "texts": printed}],
+                                    expected_sha256=epub.get("epub_sha256"))
+        except FileNotFoundError:
+            if epub_path.is_file():
+                raise
+            return  # Local mode can still verify against the photographed OCR.
+        if (not isinstance(results, list) or len(results) != len(printed) or
+                any(result is not True for result in results)):
             raise LibrarianError("RECONCILIATION_REQUIRED", "accepted text disagrees with EPUB")
+
+
+def _check_review_snapshot(lib: Library, owner: str, capture_id: str, detail: dict, run: dict) -> None:
+    try:
+        current = pending_extractions(lib, owner, capture_id)
+    except LibrarianError as error:
+        if error.code != "OBJECT_NOT_FOUND":
+            raise
+        raise LibrarianError("REVISION_CONFLICT", "pending review changed during reconciliation") from error
+    if current != detail or lib.get(owner, "ProcessingRun", run["id"]) != run:
+        raise LibrarianError("REVISION_CONFLICT", "review changed during reconciliation")
 
 
 def auto_reconcile_fully_reviewed(lib: Library, owner: str, capture_id: str) -> dict | None:
@@ -97,17 +121,12 @@ def auto_reconcile_fully_reviewed(lib: Library, owner: str, capture_id: str) -> 
         if len(reasons) != item["revision"] - 1 or any(
                 reason != "capture resolution" for reason in reasons):
             return None
+    run = lib.get(owner, "ProcessingRun", detail["pending_run_id"])
+    accepted = {key: item["corrected_text"] for key, item in decisions.items()
+                if item["decision"] == "accept"}
+    _verify_printed_boundaries(lib, owner, run, detail["proposed"], accepted)
     with lib.transaction():
-        current = pending_extractions(lib, owner, capture_id)
-        if (current["pending_run_id"] != detail["pending_run_id"] or
-                {(item["trace_id"], item["revision"]) for item in current["current"]} !=
-                {(item["trace_id"], item["revision"]) for item in detail["current"]} or
-                {item["candidate_id"]: item for item in current["review_decisions"]} != decisions):
-            raise LibrarianError("REVISION_CONFLICT", "review changed during reconciliation")
-        run = lib.get(owner, "ProcessingRun", detail["pending_run_id"])
-        accepted = {key: item["corrected_text"] for key, item in decisions.items()
-                    if item["decision"] == "accept"}
-        _verify_printed_boundaries(lib, owner, run, current["proposed"], accepted)
+        _check_review_snapshot(lib, owner, capture_id, detail, run)
         traces = reconcile_extraction(lib, owner, capture_id, run["extractor_version"],
                                       reviewed_candidates=accepted,
                                       expected_run_id=run["id"])
@@ -144,28 +163,41 @@ def finalize_review(lib: Library, message: dict) -> dict:
                    "owner_id TEXT NOT NULL, source_key TEXT NOT NULL, "
                    "fingerprint TEXT NOT NULL, result TEXT NOT NULL, "
                    "PRIMARY KEY(owner_id,source_key))")
-    with lib.transaction():
+    def prior_result():
         prior = lib.db.execute("SELECT fingerprint,result FROM gateway_review_finalizations "
                                "WHERE owner_id=? AND source_key=?", (owner, source_key)).fetchone()
         if prior:
             if prior["fingerprint"] != fingerprint:
                 raise LibrarianError("IDEMPOTENCY_CONFLICT", "source review changed")
             return json.loads(prior["result"])
+        return None
+
+    if (prior := prior_result()) is not None:
+        return prior
+    try:
         detail = pending_extractions(lib, owner, capture_id)
-        if detail["pending_run_id"] != run_id or {
-                (item["trace_id"], item["revision"]) for item in detail["current"]} != {
-                (item["trace_id"], item["revision"]) for item in current}:
-            raise LibrarianError("REVISION_CONFLICT", "review snapshot changed")
-        candidates = {item["candidate_id"] for item in detail["proposed"]}
-        decisions = {item["candidate_id"]: item for item in detail["review_decisions"]}
-        if candidates != decisions.keys():
-            raise LibrarianError("RECONCILIATION_REQUIRED", "every proposed candidate needs review")
-        if detail["ocr_gaps"]:
-            raise LibrarianError("RECONCILIATION_REQUIRED", "unreviewed OCR gaps remain")
-        accepted = {key: item["corrected_text"] for key, item in decisions.items()
-                    if item["decision"] == "accept"}
-        run = lib.get(owner, "ProcessingRun", run_id)
-        _verify_printed_boundaries(lib, owner, run, detail["proposed"], accepted)
+    except LibrarianError as error:
+        if error.code == "OBJECT_NOT_FOUND" and (prior := prior_result()) is not None:
+            return prior
+        raise
+    if detail["pending_run_id"] != run_id or {
+            (item["trace_id"], item["revision"]) for item in detail["current"]} != {
+            (item["trace_id"], item["revision"]) for item in current}:
+        raise LibrarianError("REVISION_CONFLICT", "review snapshot changed")
+    candidates = {item["candidate_id"] for item in detail["proposed"]}
+    decisions = {item["candidate_id"]: item for item in detail["review_decisions"]}
+    if candidates != decisions.keys():
+        raise LibrarianError("RECONCILIATION_REQUIRED", "every proposed candidate needs review")
+    if detail["ocr_gaps"]:
+        raise LibrarianError("RECONCILIATION_REQUIRED", "unreviewed OCR gaps remain")
+    accepted = {key: item["corrected_text"] for key, item in decisions.items()
+                if item["decision"] == "accept"}
+    run = lib.get(owner, "ProcessingRun", run_id)
+    _verify_printed_boundaries(lib, owner, run, detail["proposed"], accepted)
+    with lib.transaction():
+        if (prior := prior_result()) is not None:
+            return prior
+        _check_review_snapshot(lib, owner, capture_id, detail, run)
         traces = reconcile_extraction(lib, owner, capture_id, run["extractor_version"],
                                       reviewed_candidates=accepted,
                                       expected_run_id=run_id)

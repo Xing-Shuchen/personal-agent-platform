@@ -20,3 +20,10 @@ page_numbers:
   enabled: true
   corner_width_fraction: 0.30
   corner_height_fraction: 0.12
+
+# Optional full remote processing. The worker selects its own OCR models.
+# runner:
+#   mode: ssh
+#   command: [ssh, "-o", "BatchMode=yes", "<compute-host>", python, "-u", "-m",
+#             bookscan.remote_runner, "--config", "<worker-config>", "--cache-dir", "<private-cache>"]
+#   timeout: 900

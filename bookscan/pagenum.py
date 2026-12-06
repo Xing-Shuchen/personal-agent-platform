@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import re
 
-from .inputs import bbox_to_source
-from .vision import crop, expand
-
-
 def detect_page_number(working, detections: list[dict], ocr, page: dict,
                        config: dict) -> dict:
+    from .inputs import bbox_to_source
+    from .vision import crop, expand
+
     height, width = working.shape[:2]
     fraction_x = float(config.get("corner_width_fraction", .30))
     fraction_y = float(config.get("corner_height_fraction", .12))

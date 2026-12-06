@@ -1,22 +1,65 @@
 # Bookscan in Librarian
 
-`bookscan_adapter.py` runs the optional `bookscan/` OCR processor in a separate Python interpreter and adapts its output to `PageObservation`. The interpreter is selected by `bookscanPython` in the OpenClaw plugin or `LIBRARIAN_BOOKSCAN_PYTHON` locally. OCR weights and source books stay on the user's machine.
+Librarian adapts Bookscan reports to `PageObservation`. Reports, crops,
+source books and SQLite state live under ignored `var/librarian/`. The
+OpenClaw plugin, review server and Feishu Bitable bridge run on the Librarian
+host. A processor version change creates a pending observation for review
+when a previous extraction already produced traces.
 
-`local-processing/config.yaml` is a generic template. A user may copy it to ignored `local-processing/config.local.yaml` for machine-specific settings, and add ignored `local-processing/manifest.json` and `inputs.sha256` for hand reviewed image regions. Without them, captures use the full oriented image with no preset annotation or bracket regions. This does not imply the page lacks handwriting; uncertain results require review.
+Copy `local-processing/config.yaml` to ignored
+`local-processing/config.local.yaml` for machine-specific settings. Add
+ignored `local-processing/manifest.json` and `inputs.sha256` to use
+hand-reviewed regions for exact sample bytes. Other captures use the full
+EXIF-oriented image with no preset annotation or bracket regions.
 
-Bookscan reports, crops, source books, and trace state live under ignored `var/librarian/`. A processor version change creates a pending observation for reconciliation rather than overwriting a corrected trace.
+## Full remote processing over SSH
 
-## Optional remote OCR
+Set `runner.mode: ssh` and give `runner.command` as an argument list. For
+example, when the compute host's Python environment can import `bookscan`:
 
-Set `models.remote_command` in the ignored local configuration to an argument
-list that starts `python -u -m bookscan.remote_ocr --config <worker-config>` on
-the compute host, for example through SSH. The worker config selects local
-model paths and `device: gpu:0`; it must not contain `remote_command` itself.
-`models.remote_timeout` sets the response timeout in seconds (default 120).
+```yaml
+runner:
+  mode: ssh
+  command: [ssh, "-o", "BatchMode=yes", "<compute-host>", python, "-u", "-m",
+            bookscan.remote_runner, "--config", "<worker-config>", "--cache-dir", "<private-cache>"]
+  timeout: 900
+```
 
-The worker stays loaded for one processing run. Only lossless PNG images and
-OCR geometry/text cross its standard input/output; EPUB alignment, evidence,
-review and databases remain local. Model hashes come from the worker's actual
-weights. Transport failures surface as processing errors; there is no silent
-switch to different models. Keep compute environments, weights and working
-caches on fast storage; use archive disks for cold copies and backups.
+Deploy the `bookscan/` package to the compute host and make it importable
+from the configured interpreter. Install the image and EPUB dependencies,
+PaddleOCR, PaddleX and the PaddlePaddle distribution for the selected device.
+The worker config accepts JSON or YAML and supplies `models.detection_name`,
+`models.detection_dir`, `models.recognition_name`, `models.recognition_dir`
+and `models.device`. Relative model directories resolve from the worker
+config file. Prepare the weights before starting a run. The worker requires
+local weights and rejects `models.remote_command`. Remove that setting from
+the Librarian config when switching to full remote mode.
+
+The compute host receives original capture bytes, capture settings, any
+matching reviewed manifest entry and the source EPUB on a cache miss. Its
+private `epubs/` cache stores SHA-256-verified books and optional ISBN
+bibliography. Protect that directory and manage its retention on the compute
+host. EPUB lookups for chapter placement, printed-text verification and OPF
+metadata use the same cache. The worker creates the oriented PNG, OCR and
+alignment results, crops and review page in a temporary workspace. Librarian
+validates the returned bundle and publishes it atomically to its local
+`bookscan-runs/` tree.
+
+`runner.timeout` sets the deadline for each SSH exchange in seconds (default
+900). A complete report for one processed page remains usable when Bookscan
+exits with status 1 and carries partial-failure warnings. A failed page,
+exit status 2, transport failure, timeout or invalid bundle fails the
+extraction. The processor fingerprint includes the remote processing code,
+installed packages, OCR device and actual model weights.
+
+## Local processing and optional remote OCR
+
+Omit `runner` to run Bookscan in the host's processing interpreter, selected
+by `bookscanPython` in the OpenClaw plugin or
+`LIBRARIAN_BOOKSCAN_PYTHON` locally. To offload just OCR, set
+`models.remote_command` to an argument list that starts
+`python -u -m bookscan.remote_ocr --config <worker-config>` on the compute
+host. The worker config selects its model paths and device.
+`models.remote_timeout` sets the response deadline in seconds (default 120).
+Only PNG images and OCR geometry and text cross that connection. EPUB
+alignment, crops, reports and review stay on the Librarian host.

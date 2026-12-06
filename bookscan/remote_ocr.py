@@ -42,6 +42,8 @@ class RemoteOCR:
             self.det_name = ready["detection_name"]
             self.rec_name = ready["recognition_name"]
             self.hashes = ready["hashes"]
+            self.device = ready.get("device")
+            self.packages = ready.get("packages")
         except BaseException:
             self.close()
             raise
@@ -118,12 +120,14 @@ def serve(config):
 
     try:
         with contextlib.redirect_stdout(sys.stderr):
+            from .environment import package_versions
             from .vision import OCR
             if config["models"].get("remote_command"):
                 raise ValueError("worker config must select local models")
             ocr = OCR(config)
         send({"detection_name": ocr.det_name, "recognition_name": ocr.rec_name,
-              "hashes": ocr.hashes})
+              "hashes": ocr.hashes, "device": getattr(ocr, "device", config["models"].get("device", "cpu")),
+              "packages": package_versions()})
         for line in sys.stdin:
             request = json.loads(line)
             image = cv2.imdecode(np.frombuffer(base64.b64decode(request["image"]),

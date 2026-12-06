@@ -254,7 +254,7 @@ def test_bad_batch_does_not_starve_later_batch(tmp_path: Path, monkeypatch) -> N
             ids.append(receipt["batch_id"])
 
     seen = []
-    def process(_lib, _root, _vault, _owner, batch, _model):
+    def process(_lib, _root, _vault, _owner, batch, _model, _processor):
         seen.append(batch["id"])
         if batch["id"] == ids[0]:
             raise LibrarianError("CONTEXT_CONFLICT", "first batch failed")
@@ -481,7 +481,7 @@ def test_physical_batch_finishes_while_digital_source_is_blocked(tmp_path: Path,
 
     monkeypatch.setattr(worker, "_sync_digital", slow_digital)
     monkeypatch.setattr(worker, "_process_batch", lambda _lib, _root, _vault,
-                        _owner, batch, _model:
+                        _owner, batch, _model, _processor:
                         {"batch_id": batch["id"], "status": "processed", "traces": 1})
     monkeypatch.setattr(worker, "_now", lambda: "2099-01-01T00:00:00+00:00")
 
@@ -701,3 +701,41 @@ def test_chapter_note_layout_uses_epub_order_without_page_grouping() -> None:
     assert "## 第 39 页" not in rendered
     assert "> 📖 第 39 页" in rendered
     assert rendered.count('data-librarian-trace=') == 4
+
+
+def test_worker_delegates_catalog_and_chapter_lookup_without_a_write_transaction(tmp_path, monkeypatch):
+    from agents.librarian.runtime import bookscan_adapter, worker
+    from agents.librarian.runtime.bookscan_runner import BookscanRunner
+
+    bookscan_adapter.LOCAL_CONFIG.write_text(json.dumps({
+        "runner": {"mode": "ssh", "command": ["fixture-peer"]}}))
+    isbn = "9780000000002"
+    (tmp_path / "source-books").mkdir()
+    epub = tmp_path / "source-books" / f"{isbn}.epub"
+    epub.write_bytes(b"can only be read by the fixture peer")
+    printed = "A quotation with known chapter and offset."
+    calls = []
+
+    with Library(tmp_path) as lib:
+        def lookup(_runner, path, queries, *, expected_sha256):
+            assert not lib.db.in_transaction
+            assert path == epub
+            query, = queries
+            calls.append(query)
+            if query["kind"] == "opf_metadata":
+                return [{"title": ["Fixture title"], "creator": ["Fixture author"]}]
+            return [{"titles": [[1, "Fixture chapter"]], "positions": [[1, 42.0]]}]
+
+        monkeypatch.setattr(BookscanRunner, "epub_lookup", lookup)
+        assert _catalog(lib, "owner", isbn, epub, _batch("chat", "capture-a")) == "Fixture title"
+
+        def trace(identifier, text, y):
+            return {"id": identifier, "content": {"printed_text": {"text": text}},
+                    "location": {"page": None, "page_region_id": "page_0", "bbox": [0, y, 1, y + .1]},
+                    "source": {"capture_id": "capture-a"}}
+
+        traces = [trace("rt_printed", printed, .2), trace("rt_note", None, .3)]
+        assert worker._chapter_layout(tmp_path, isbn, traces) == (
+            {1: "Fixture chapter"}, {"rt_printed": (1, 42.0), "rt_note": (1, 42.5)})
+
+    assert calls == [{"kind": "opf_metadata"}, {"kind": "chapter_layout", "texts": [printed]}]

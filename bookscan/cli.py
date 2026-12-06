@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.metadata
 import json
 import os
 import platform
@@ -18,6 +17,7 @@ import yaml
 from . import __version__
 from .annotations import collect_annotations
 from .brackets import collect_brackets
+from .environment import package_versions
 from .epub import EpubIndex
 from .groups import group_adjacent
 from .inputs import (bbox_from_source, bbox_to_source, discover, infer_page_roi,
@@ -411,11 +411,12 @@ def run(config_path: Path, limit: int | None = None,
         "version": __version__, "created_utc": datetime.now(timezone.utc).isoformat(),
         "config": config, "epub": index.metadata() if index else None,
         "models": {"detection_name": ocr.det_name, "recognition_name": ocr.rec_name,
-                   "hashes": ocr.hashes},
+                   "hashes": ocr.hashes,
+                   "device": getattr(ocr, "device", None if config["models"].get(
+                       "remote_command") else config["models"].get("device", "cpu"))},
         "environment": {"python": sys.version, "platform": platform.platform(),
-            "packages": {name: importlib.metadata.version(name) for name in
-                ("paddleocr", "paddlepaddle", "opencv-contrib-python", "numpy",
-                 "pillow", "rapidfuzz", "lxml")},
+            "packages": package_versions(),
+            **({"remote_ocr_packages": ocr.packages} if getattr(ocr, "packages", None) else {}),
             "requirements_lock_sha256": sha256(root / "requirements.lock")
                 if (root / "requirements.lock").is_file() else None},
         "page_count": len(page_records), "line_count": len(all_lines),

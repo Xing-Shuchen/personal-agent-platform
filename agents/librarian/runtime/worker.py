@@ -18,12 +18,9 @@ import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from zipfile import ZipFile
-from xml.etree import ElementTree as ET
+from bookscan.runner_protocol import file_sha256
 
-from bookscan.epub import EpubIndex
-
-from .bookscan_adapter import bookscan_extractor, processor_fingerprint
+from .bookscan_adapter import bookscan_extractor, epub_queries, processor_fingerprint
 from .review_index import build_index as build_review_index
 from .gateway_review_finalize import auto_reconcile_fully_reviewed
 from .pipeline import (process_capture, reconcile_extraction,
@@ -137,20 +134,6 @@ def _notified_batch_is_current(batch: dict, *, notified: bool,
                 for capture_id in captures))
 
 
-def _epub_metadata(path: Path) -> dict:
-    values: dict[str, list[str]] = {}
-    with ZipFile(path) as archive:
-        for name in archive.namelist():
-            if name.lower().endswith(".opf"):
-                root = ET.fromstring(archive.read(name))
-                for element in root.iter():
-                    key = element.tag.split("}")[-1]
-                    if key in {"title", "creator", "publisher", "date", "language"} and element.text:
-                        values.setdefault(key, []).append(element.text.strip())
-                break
-    return values
-
-
 def _isbn_metadata(root: Path, isbn: str | None) -> dict:
     """Read an ISBN-keyed, source-attributed bibliographic record."""
     if not isbn or not re.fullmatch(r"\d{13}", isbn):
@@ -230,8 +213,9 @@ def _processing_batches(batches: list[dict]) -> list[dict]:
     return merged
 
 
-def _catalog(lib: Library, owner: str, isbn: str, epub: Path, batch: dict) -> str:
-    metadata = _epub_metadata(epub)
+def _catalog(lib: Library, owner: str, isbn: str, epub: Path, batch: dict, *,
+             epub_sha256: str | None = None) -> str:
+    metadata, = epub_queries(epub, [{"kind": "opf_metadata"}], expected_sha256=epub_sha256)
     title = metadata.get("title", [isbn])[0].split("（", 1)[0].split("(", 1)[0].strip()
     common = {"schema_version": "0.1.0", "owner_id": owner,
               "created_at": _now(), "revision": 1, "supersedes_revision": None}
@@ -364,11 +348,11 @@ _RETRYABLE_CODES = {"WORKER_FAILED", "EXTRACTOR_UNAVAILABLE",
                     "EXTRACTION_SCHEMA_INVALID"}
 
 
-def _retry_fingerprint(root: Path, vision_model: str) -> str:
-    sources = [(path.name, hashlib.sha256(path.read_bytes()).hexdigest())
+def _retry_fingerprint(root: Path, vision_model: str, processor_version: str) -> str:
+    sources = [(path.name, file_sha256(path))
                for path in sorted((root / "source-books").glob("*.epub"))]
     return hashlib.sha256(json.dumps({"vision_model": vision_model,
-                                      "bookscan": processor_fingerprint(),
+                                      "bookscan": processor_version,
                                       "sources": sources}, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -477,23 +461,16 @@ def _chapter_layout(root: Path, isbn: str, traces: list[dict]) -> tuple[dict[int
     path = root / "source-books" / f"{isbn}.epub"
     if not path.is_file():
         return {}, {}
-    index = EpubIndex(path)
-    titles = {chapter["spine_index"]: next(
-        (line.strip() for line in chapter["text"].splitlines() if line.strip()),
-        "章节待核对") for chapter in index.chapters}
-    positions: dict[str, tuple[int, float]] = {}
+    printed = [(trace, text) for trace in traces
+               if (text := trace["content"]["printed_text"]["text"])]
+    layout, = epub_queries(path, [{"kind": "chapter_layout", "texts": [text for _, text in printed]}])
+    titles = dict(layout["titles"])
+    positions = {}
     anchored = []
-    for trace in traces:
-        printed = trace["content"]["printed_text"]["text"]
-        if not printed:
-            continue
-        candidates = index.candidates(printed, limit=5)
-        if not candidates or candidates[0]["similarity"] * candidates[0]["query_coverage"] < .55:
-            continue
-        candidate = candidates[0]
-        key = (candidate["spine_index"], float(candidate["start"]))
-        positions[trace["id"]] = key
-        anchored.append(trace)
+    for (trace, _), position in zip(printed, layout["positions"], strict=True):
+        if position is not None:
+            positions[trace["id"]] = tuple(position)
+            anchored.append(trace)
     for trace in traces:
         if trace["id"] in positions or not anchored:
             continue
@@ -789,14 +766,12 @@ def _consolidate_generated_note(lib: Library, owner: str, title: str,
                                        presentation_version=version,
                                        received_at_by_capture=received).strip()
                     for version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)]
-        variants.append(_render_batch_note(
-            batch, title, traces, created=stamp.group(1), presentation_version=11,
-            received_at_by_capture=received,
-            chapter_layout=_chapter_layout(lib.root, isbn, traces)).strip())
-        variants.append(_render_batch_note(
-            batch, title, traces, created=stamp.group(1), presentation_version=12,
-            received_at_by_capture=received,
-            chapter_layout=_chapter_layout(lib.root, isbn, traces)).strip())
+        if block not in variants:
+            layout = _chapter_layout(lib.root, isbn, traces)
+            variants.extend(_render_batch_note(
+                batch, title, traces, created=stamp.group(1), presentation_version=version,
+                received_at_by_capture=received, chapter_layout=layout).strip()
+                for version in (11, 12))
         variants.extend([_render_batch_note_legacy(batch, title, traces,
                                                    created=stamp.group(1)).strip(),
                          _render_batch_note_legacy(batch, title, traces,
@@ -1052,7 +1027,7 @@ def _resolve_batch_page_sequence(lib: Library, owner: str, batch: dict) -> None:
 
 
 def _process_batch(lib: Library, root: Path, vault: Path | None, owner: str,
-                   batch: dict, vision_model: str) -> dict:
+                   batch: dict, vision_model: str, processor_version: str) -> dict:
     if vault:
         _remove_vault_images(vault, batch)
         _hide_vault_markers(vault, batch)
@@ -1060,8 +1035,9 @@ def _process_batch(lib: Library, root: Path, vault: Path | None, owner: str,
     match = _book_for_assigned_context(lib, root, owner, batch["capture_ids"])
     if match:
         isbn, epub = match
+        epub_hash = file_sha256(epub)
         try:
-            title = _catalog(lib, owner, isbn, epub, batch)
+            title = _catalog(lib, owner, isbn, epub, batch, epub_sha256=epub_hash)
         except LibrarianError as error:
             if error.code != "CONTEXT_CONFLICT":
                 raise
@@ -1069,17 +1045,17 @@ def _process_batch(lib: Library, root: Path, vault: Path | None, owner: str,
     if match:
         batch["isbn"] = isbn
         batch["bibliography"] = _isbn_metadata(root, isbn)
-        epub_hash = hashlib.sha256(epub.read_bytes()).hexdigest()[:16]
-        version = f"bookscan-segment-v1:{processor_fingerprint()}:{isbn}:{epub_hash}"
+        version = f"bookscan-segment-v1:{processor_version}:{isbn}:{epub_hash[:16]}"
         work_root = root / "bookscan-runs" / hashlib.sha256(owner.encode()).hexdigest()[:16]
-        extractor = bookscan_extractor(epub, work_root=work_root)
+        extractor = bookscan_extractor(epub, work_root=work_root,
+                                       expected_epub_sha256=epub_hash, expected_processor=processor_version)
         pending_review_ids = _latest_pending_review_ids(
             _current(lib, owner, "ProcessingRun"))
     else:
         title = "待确认书籍"
-        version = f"bookscan-segment-v1:{processor_fingerprint()}:no-epub"
+        version = f"bookscan-segment-v1:{processor_version}:no-epub"
         work_root = root / "bookscan-runs" / hashlib.sha256(owner.encode()).hexdigest()[:16]
-        extractor = bookscan_extractor(None, work_root=work_root)
+        extractor = bookscan_extractor(None, work_root=work_root, expected_processor=processor_version)
         pending_review_ids = set()
     for capture_id in batch["capture_ids"]:
         try:
@@ -1227,7 +1203,8 @@ def run(root: Path, vault: Path | None, owner: str, *,
                     _repair_legacy_auto_affinity(lib, owner)
                     _repair_trace_index_best_effort(lib, owner)
                     results.extend(_refresh_generated_notes(lib, owner, vault))
-                    retry_fingerprint = _retry_fingerprint(root, vision_model)
+                    retry_fingerprint = None
+                    processor_error = None
                     for batch in _processing_batches([item for item in _current(lib, owner, "CaptureBatch")
                                                       if item["status"] != "discarded"]):
                         newest = max((lib.get(owner, "PageCapture", capture_id)["received_at"]
@@ -1236,6 +1213,13 @@ def run(root: Path, vault: Path | None, owner: str, *,
                         if (datetime.fromisoformat(_now()) -
                                 datetime.fromisoformat(newest)).total_seconds() < 45:
                             continue
+                        if retry_fingerprint is None:
+                            try:
+                                processor_version = processor_fingerprint()
+                            except Exception as error:
+                                processor_error = error
+                                processor_version = "unavailable"
+                            retry_fingerprint = _retry_fingerprint(root, vision_model, processor_version)
                         status_file = root / "batch-status" / f"{batch['id']}.json"
                         now = _now()
                         due, previous_attempts = _retry_due(status_file, now,
@@ -1243,7 +1227,11 @@ def run(root: Path, vault: Path | None, owner: str, *,
                         if not due:
                             continue
                         try:
-                            outcome = _process_batch(lib, root, vault, owner, batch, vision_model)
+                            if processor_error is not None:
+                                raise LibrarianError("EXTRACTOR_UNAVAILABLE",
+                                                     "Bookscan processor description unavailable") from processor_error
+                            outcome = _process_batch(lib, root, vault, owner, batch, vision_model,
+                                                     processor_version)
                             if outcome["status"] == "unchanged":
                                 traces = [trace for trace in _current(lib, owner, "ReadingTrace")
                                           if trace["status"] == "active" and

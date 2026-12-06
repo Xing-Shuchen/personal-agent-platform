@@ -1,8 +1,7 @@
-"""Run the local bookscan processor and adapt its evidence to PageObservation."""
+"""Run Bookscan and adapt its evidence to PageObservation."""
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import subprocess
@@ -12,10 +11,12 @@ from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageOps
 import yaml
 
-from .pipeline import ExtractionOutput
+from bookscan.capture import CAPTURE_OPERATIONS, SETTINGS, prepare_capture
+from bookscan.runner_protocol import ProtocolError, file_sha256
+
+from .bookscan_runner import BookscanRunner
 
 
 REPO = Path(__file__).resolve().parents[3]
@@ -24,7 +25,7 @@ LOCAL_CONFIG = SAMPLE_ROOT / "config.local.yaml"
 
 
 @lru_cache(maxsize=1)
-def processor_fingerprint() -> str:
+def _local_processor_fingerprint() -> str:
     """Bind extraction retries to processing code, config and weights.
 
     Review-page rendering and evaluation only consume a finished run. Editing
@@ -32,13 +33,12 @@ def processor_fingerprint() -> str:
     """
     digest = hashlib.sha256()
     sources = [*sorted(path for path in (REPO / "bookscan").glob("*.py")
-                       if path.name not in {"review.py", "evaluate.py"}),
+                       if path.name not in {"review.py", "evaluate.py", "remote_runner.py"}),
                SAMPLE_ROOT / "config.yaml", LOCAL_CONFIG, SAMPLE_ROOT / "manifest.json",
                SAMPLE_ROOT / "inputs.sha256"]
     # The adapter's imports and fingerprint implementation do not change the
     # observation; adapt_report and the extractor below do.
-    adapter_processing = Path(__file__).read_bytes().split(b"\ndef _box(", 1)[1]
-    digest.update(b"def _box(" + adapter_processing)
+    digest.update(_adapter_processing())
     for name in ("PP-OCRv5_mobile_det", "PP-OCRv5_mobile_rec"):
         sources += sorted((Path.home() / ".paddlex" / "official_models" / name).rglob("*"))
     for path in sources:
@@ -53,6 +53,60 @@ def processor_fingerprint() -> str:
     # Preserve the run identity for the current deployed core; any processing
     # change still yields a new hash and goes through reconciliation.
     return {"152f23333f2f08f7": "30a517d9be8dd3b7"}.get(core, core)
+
+
+def _config() -> dict:
+    path = LOCAL_CONFIG if LOCAL_CONFIG.is_file() else SAMPLE_ROOT / "config.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("Bookscan configuration must be a mapping")
+    return config
+
+
+def _remote(config: dict) -> BookscanRunner | None:
+    return BookscanRunner(config["runner"]) if "runner" in config else None
+
+
+def _adapter_processing() -> bytes:
+    return b"def _box(" + Path(__file__).read_bytes().split(b"\ndef _box(", 1)[1]
+
+
+def processor_fingerprint() -> str:
+    config = _config()
+    runner = _remote(config)
+    if runner is None:
+        return _local_processor_fingerprint()
+    return _remote_fingerprint(config, runner.describe())
+
+
+def _remote_fingerprint(config: dict, description: dict) -> str:
+    digest = hashlib.sha256(json.dumps({
+        "worker": description,
+        "settings": {key: config[key] for key in SETTINGS if key in config},
+        "protocol": file_sha256(REPO / "bookscan" / "runner_protocol.py"),
+    }, sort_keys=True, ensure_ascii=False).encode())
+    digest.update(_adapter_processing())
+    for filename in ("manifest.json", "inputs.sha256"):
+        path = SAMPLE_ROOT / filename
+        if path.is_file():
+            digest.update(filename.encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def epub_queries(epub: Path, queries: list[dict], *, expected_sha256: str | None = None) -> list:
+    """Apply the same EPUB queries on the selected processing host."""
+    runner = _remote(_config())
+    if runner is not None:
+        from .store import LibrarianError
+
+        try:
+            return runner.epub_lookup(epub, queries, expected_sha256=expected_sha256)
+        except Exception as error:
+            raise LibrarianError("EXTRACTOR_UNAVAILABLE", "remote Bookscan EPUB lookup failed") from error
+    from bookscan.epub_lookup import lookup
+
+    return lookup(epub, queries)
 
 
 def _jsonl(path: Path) -> list[dict]:
@@ -143,40 +197,85 @@ def adapt_report(report: dict, width: int, height: int) -> dict:
     return observation
 
 
-def _manifest_entry(original: bytes, oriented_size: tuple[int, int]) -> dict:
-    """Reuse hand reviewed regions only for the exact sample bytes."""
+def _reviewed_entry(original: bytes) -> dict | None:
+    """Find hand-reviewed sample regions by exact original image digest."""
     manifest_path = SAMPLE_ROOT / "manifest.json"
     hashes_path = SAMPLE_ROOT / "inputs.sha256"
     if not manifest_path.is_file() or not hashes_path.is_file():
-        return {"file": "capture.png", "annotation_regions": [], "bracket_regions": []}
-    sample_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return None
     digest = hashlib.sha256(original).hexdigest()
     known = dict(line.strip().split(maxsplit=1) for line in
-                 hashes_path.read_text(encoding="utf-8").splitlines()
-                 if line.strip())
-    for entry in sample_manifest["pages"]:
-        if known.get(digest) == entry["file"]:
-            with Image.open(io.BytesIO(original)) as image:
-                if image.getexif().get(274) not in (None, 1):
-                    break
-            return {**entry, "file": "capture.png"}
-    return {"file": "capture.png", "annotation_regions": [],
-            "bracket_regions": []}
+                 hashes_path.read_text(encoding="utf-8").splitlines() if line.strip())
+    if digest not in known:
+        return None
+    sample_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return next((entry for entry in sample_manifest["pages"] if known[digest] == entry["file"]), None)
+
+
+def _load_report(output: Path) -> dict:
+    report = {key: _jsonl(output / f"{key}.jsonl") for key in
+              ("pages", "lines", "groups", "annotations", "brackets", "review_candidates", "failures")}
+    report["run"] = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    return report
+
+
+def _extraction_output(report: dict, derivative: bytes, width: int, height: int):
+    from .pipeline import ExtractionOutput
+
+    observation = adapt_report(report, width, height)
+    return ExtractionOutput(raw=json.dumps(report, ensure_ascii=False).encode(),
+                            derivative=derivative, derivative_width=width, derivative_height=height,
+                            operations=CAPTURE_OPERATIONS,
+                            observation=json.dumps(observation, ensure_ascii=False).encode())
+
+
+def _validate_remote_report(output: Path, report: dict, derivative: bytes,
+                            width: int, height: int) -> None:
+    pages = report["pages"]
+    if len(pages) != 1 or pages[0]["processing_status"] != "processed":
+        raise ProtocolError("bookscan must process exactly one page per capture")
+    page = pages[0]
+    if (page["source_file"] != "capture.png" or page["source_size"] != [width, height] or
+            page["source_sha256"] != hashlib.sha256(derivative).hexdigest()):
+        raise ProtocolError("remote Bookscan report does not match its capture")
+    for name in (f"pages/{page['page_id']}.jpg", f"overlays/{page['page_id']}.jpg",
+                 *(row[key] for section in ("lines", "groups", "annotations", "brackets")
+                   for row in report[section] for key in ("evidence_crop", "text_crop") if key in row)):
+        path = (output / name).resolve()
+        if not path.is_relative_to(output) or not path.is_file():
+            raise ProtocolError("missing or unsafe remote Bookscan evidence path")
 
 
 def bookscan_extractor(epub: Path | None, *, python: Path | None = None,
-                       work_root: Path | None = None):
-    """Return an extractor that invokes the isolated PaddleOCR environment."""
-    interpreter = str(python or os.environ.get("LIBRARIAN_BOOKSCAN_PYTHON") or sys.executable)
-    config_path = LOCAL_CONFIG if LOCAL_CONFIG.is_file() else SAMPLE_ROOT / "config.yaml"
-    template = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+                       work_root: Path | None = None, expected_epub_sha256: str | None = None,
+                       expected_processor: str | None = None):
+    """Return an extractor that uses the selected local or SSH processor."""
+    template = _config()
+    runner = _remote(template)
+    if runner is not None:
+        from bookscan.review import _isbn_metadata
 
-    def extract(original: bytes) -> ExtractionOutput:
-        with Image.open(io.BytesIO(original)) as image:
-            oriented = ImageOps.exif_transpose(image).convert("RGB")
-        width, height = oriented.size
-        derivative = io.BytesIO()
-        oriented.save(derivative, format="PNG")
+        metadata = _isbn_metadata({"config": {"epub": str(epub.resolve())}}) if epub else {}
+
+        def extract_remote(original: bytes):
+            with runner.run_capture(
+                    original, work_root=work_root, epub=epub,
+                    settings={key: template[key] for key in SETTINGS if key in template},
+                    manifest_entry=_reviewed_entry(original), isbn_metadata=metadata or None,
+                    expected_epub_sha256=expected_epub_sha256) as result:
+                output, derivative, width, height, identity = result
+                if (expected_processor is not None and
+                        _remote_fingerprint(template, identity) != expected_processor):
+                    raise ProtocolError("remote Bookscan processor changed after description")
+                report = _load_report(output)
+                _validate_remote_report(output, report, derivative, width, height)
+                return _extraction_output(report, derivative, width, height)
+        return extract_remote
+
+    interpreter = str(python or os.environ.get("LIBRARIAN_BOOKSCAN_PYTHON") or sys.executable)
+
+    def extract(original: bytes):
+        derivative, (width, height), entry = prepare_capture(original, _reviewed_entry(original))
         if work_root is None:
             workspace = tempfile.TemporaryDirectory(prefix="librarian-bookscan-")
         else:
@@ -185,13 +284,11 @@ def bookscan_extractor(epub: Path | None, *, python: Path | None = None,
             workspace = nullcontext(tempfile.mkdtemp(prefix="run-", dir=runs_root))
         with workspace as temporary:
             root = Path(temporary)
-            (root / "capture.png").write_bytes(derivative.getvalue())
-            (root / "manifest.json").write_text(json.dumps({"pages": [
-                _manifest_entry(original, (width, height))]}, ensure_ascii=False),
-                encoding="utf-8")
-            config = {**template, "root": str(root), "epub": str(epub.resolve()) if epub else None}
-            (root / "config.yaml").write_text(json.dumps(config, ensure_ascii=False),
+            (root / "capture.png").write_bytes(derivative)
+            (root / "manifest.json").write_text(json.dumps({"pages": [entry]}, ensure_ascii=False),
                                                encoding="utf-8")
+            config = {**template, "root": str(root), "epub": str(epub.resolve()) if epub else None}
+            (root / "config.yaml").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
             result = subprocess.run([interpreter, "-m", "bookscan", "run", "--config",
                                      str(root / "config.yaml")], cwd=REPO,
                                     env={**os.environ, "PYTHONPATH": str(REPO)},
@@ -202,16 +299,6 @@ def bookscan_extractor(epub: Path | None, *, python: Path | None = None,
             output = Path(result.stdout.strip().splitlines()[-1])
             if not output.is_relative_to(root) or not output.is_dir():
                 raise RuntimeError("bookscan did not return a run directory")
-            report = {key: _jsonl(output / f"{key}.jsonl") for key in
-                      ("pages", "lines", "groups", "annotations", "brackets",
-                       "review_candidates", "failures")}
-            report["run"] = json.loads((output / "run.json").read_text(encoding="utf-8"))
-            observation = adapt_report(report, width, height)
-            return ExtractionOutput(raw=json.dumps(report, ensure_ascii=False).encode(),
-                                    derivative=derivative.getvalue(),
-                                    derivative_width=width, derivative_height=height,
-                                    operations=("exif_transpose",),
-                                    observation=json.dumps(observation,
-                                                           ensure_ascii=False).encode())
+            return _extraction_output(_load_report(output), derivative, width, height)
 
     return extract

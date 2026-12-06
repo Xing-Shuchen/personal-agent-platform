@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from agents.librarian.runtime.bookscan_adapter import _manifest_entry, adapt_report
+from agents.librarian.runtime.bookscan_adapter import _reviewed_entry, adapt_report
+from bookscan.capture import prepare_capture
 
 
 def test_review_html_changes_do_not_change_processor_version(tmp_path, monkeypatch):
@@ -22,20 +23,21 @@ def test_review_html_changes_do_not_change_processor_version(tmp_path, monkeypat
     config = tmp_path / "local-processing"
     config.mkdir()
     for name in ("config.yaml", "manifest.json", "inputs.sha256"):
-        (config / name).write_text("baseline")
+        (config / name).write_text("models: {}\n")
     monkeypatch.setattr(adapter, "REPO", tmp_path)
     monkeypatch.setattr(adapter, "SAMPLE_ROOT", config)
+    monkeypatch.setattr(adapter, "LOCAL_CONFIG", config / "config.local.yaml")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    adapter.processor_fingerprint.cache_clear()
+    adapter._local_processor_fingerprint.cache_clear()
     first = adapter.processor_fingerprint()
     review.write_text("review-v2")
     evaluation.write_text("evaluation-v2")
-    adapter.processor_fingerprint.cache_clear()
+    adapter._local_processor_fingerprint.cache_clear()
     assert adapter.processor_fingerprint() == first
     (source / "vision.py").write_text("processing-v2")
-    adapter.processor_fingerprint.cache_clear()
+    adapter._local_processor_fingerprint.cache_clear()
     assert adapter.processor_fingerprint() != first
-    adapter.processor_fingerprint.cache_clear()
+    adapter._local_processor_fingerprint.cache_clear()
 from agents.librarian.runtime.pipeline import process_capture
 from agents.librarian.runtime.store import Library
 
@@ -108,6 +110,7 @@ def test_reviewable_epub_text_is_used_without_hiding_review_warning():
 def test_unrecognized_image_uses_full_frame_without_manual_regions():
     stream = io.BytesIO()
     Image.new("RGB", (90, 120), "white").save(stream, format="PNG")
-    entry = _manifest_entry(stream.getvalue(), (90, 120))
+    original = stream.getvalue()
+    _, _, entry = prepare_capture(original, _reviewed_entry(original))
     assert entry == {"file": "capture.png",
                      "annotation_regions": [], "bracket_regions": []}

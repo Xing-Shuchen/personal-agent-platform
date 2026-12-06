@@ -4,14 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
-import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from zipfile import ZipFile
 
 from lxml import etree
 
-from .inputs import sha256
+from .epub_lookup import normalized
+from .runner_protocol import file_sha256
 
 INDEX_VERSION = "0.1"
 SKIP_TAGS = {"script", "style", "nav", "rt", "rp"}
@@ -32,20 +32,10 @@ def visible_text(element: etree._Element) -> str:
     return "".join(parts)
 
 
-def normalized(text: str) -> tuple[str, list[int]]:
-    chars, mapping = [], []
-    for offset, char in enumerate(text):
-        for item in unicodedata.normalize("NFKC", char).casefold():
-            if item.isalnum():
-                chars.append(item)
-                mapping.append(offset)
-    return "".join(chars), mapping
-
-
 class EpubIndex:
     def __init__(self, path: Path):
         self.path = path.resolve()
-        self.sha256 = sha256(path)
+        self.sha256 = file_sha256(path)
         self.chapters: list[dict] = []
         self.paragraphs: list[dict] = []
         self.ngrams: dict[str, set[int]] = defaultdict(set)

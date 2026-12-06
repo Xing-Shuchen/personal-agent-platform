@@ -21,6 +21,12 @@ def model_hash(directory: Path) -> str:
     return digest.hexdigest()
 
 
+def require_model(directory: Path) -> None:
+    if not directory.is_dir() or not all((directory / file).is_file() for file in
+            ("inference.json", "inference.yml", "inference.pdiparams")):
+        raise FileNotFoundError(f"local OCR model unavailable: {directory}")
+
+
 class OCR:
     def __new__(cls, config: dict):
         if config.get("models", {}).get("remote_command"):
@@ -37,11 +43,9 @@ class OCR:
         self.det_dir = Path(models["detection_dir"]).expanduser().resolve()
         self.rec_dir = Path(models["recognition_dir"]).expanduser().resolve()
         for directory in (self.det_dir, self.rec_dir):
-            if not directory.is_dir() or not all((directory / file).is_file() for file in
-                ("inference.json", "inference.yml", "inference.pdiparams")):
-                raise FileNotFoundError(f"local OCR model unavailable: {directory}")
-        device = models.get("device", "cpu")
-        common = {"device": device, "enable_mkldnn": False}
+            require_model(directory)
+        self.device = models.get("device", "cpu")
+        common = {"device": self.device, "enable_mkldnn": False}
         self.detector = TextDetection(model_name=self.det_name,
                                       model_dir=str(self.det_dir), **common)
         self.recognizer = TextRecognition(model_name=self.rec_name,

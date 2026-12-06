@@ -36,3 +36,13 @@ def load_runtime_db():
 def chronicle_db():
     module = load_runtime_db()
     return module
+
+
+@pytest.fixture(autouse=True)
+def offline_librarian_bookscan(request):
+    if request.node.path.name.startswith("test_librarian"):
+        from agents.librarian.runtime import bookscan_adapter
+
+        monkeypatch = request.getfixturevalue("monkeypatch")
+        config = request.getfixturevalue("tmp_path") / "offline-bookscan.yaml"
+        monkeypatch.setattr(bookscan_adapter, "LOCAL_CONFIG", config)

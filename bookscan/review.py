@@ -19,18 +19,23 @@ def _e(value: object) -> str:
 
 def _isbn_metadata(meta: dict) -> dict:
     """Use a sourced local ISBN record associated with the run's EPUB."""
-    epub = meta.get("config", {}).get("epub")
-    if not isinstance(epub, str):
-        return {}
-    path = Path(epub)
-    if not re.fullmatch(r"\d{13}", path.stem):
-        return {}
-    source = path.with_suffix(".metadata.json")
-    try:
-        record = json.loads(source.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if (not isinstance(record, dict) or record.get("isbn13") != path.stem or
+    config = meta.get("config", {})
+    record = config.get("isbn_metadata")
+    if record is None:
+        epub = config.get("epub")
+        if not isinstance(epub, str):
+            return {}
+        path = Path(epub)
+        if not re.fullmatch(r"[0-9]{13}", path.stem):
+            return {}
+        try:
+            record = json.loads(path.with_suffix(".metadata.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(record, dict) or record.get("isbn13") != path.stem:
+            return {}
+    if (not isinstance(record, dict) or not isinstance(record.get("isbn13"), str) or
+            not re.fullmatch(r"[0-9]{13}", record["isbn13"]) or
             not isinstance(record.get("source_url"), str) or
             not record["source_url"].startswith("https://") or
             not isinstance(record.get("authors"), list) or
@@ -319,6 +324,9 @@ def build_review(run: Path) -> None:
     run = run.resolve()
     meta = json.loads((run / "run.json").read_text(encoding="utf-8"))
     bibliography = _isbn_metadata(meta)
+    model_config = meta["config"].get("models", {})
+    default_device = None if model_config.get("remote_command") else model_config.get("device", "cpu")
+    device = meta["models"].get("device", default_device) or "未知"
     pages = _rows(run / "pages.jsonl")
     lines = _rows(run / "lines.jsonl")
     groups = _rows(run / "groups.jsonl")
@@ -359,7 +367,7 @@ def build_review(run: Path) -> None:
              f"{len(annotations)} 处手写批注候选 · "
              f"{len(brackets)} 组角括号标记 · "
              f"{len(reviews)} 个待核对候选"
-             f" · {len(failures)} 个失败记录</p>",
+             f" · {len(failures)} 个失败记录 · OCR 设备 {_e(device)}</p>",
              *(["<section><h2>元数据</h2>",
                  f"<p>书名：{_e(bibliography.get('title'))} · "
                  f"ISBN：{_e(bibliography.get('isbn13'))}<br>"
@@ -519,7 +527,8 @@ def build_review(run: Path) -> None:
         f"- 扫描页：{len(pages)}；EPUB SHA-256：`{meta['epub']['epub_sha256'] if meta['epub'] else '未提供'}`。",
               f"- 检测模型：`{meta['models']['detection_name']}`；识别模型："
               f"`{meta['models']['recognition_name']}`。",
-              f"- CPU 本地处理耗时：{meta['elapsed_seconds']} 秒。", "",
+              f"- OCR 设备：`{device}`。",
+              f"- 处理耗时：{meta['elapsed_seconds']} 秒。", "",
               "## 机器输出", "",
               f"- 已选标记行：{len(lines)}，合并为 {len(groups)} 组；"
               f"组级 EPUB 匹配状态：{dict(counts)}。",
