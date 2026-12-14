@@ -662,3 +662,40 @@ def test_legacy_deferred_delivery_uses_global_route(tmp_path):
                            ("--channel", "test-channel"), ("--account", "test-account")]:
         assert sent[0][sent[0].index(flag) + 1] == expected
     assert json.loads(queue.read_text())["entries"] == []
+
+
+@pytest.mark.parametrize("general,political", [
+    ("news", "politics"), ("", "politics"), ("news", ""), ("NO_REPLY", "")
+])
+def test_separate_political_route(tmp_path, monkeypatch, general, political):
+    make_platform(tmp_path, "0 7 * * *", delivery="user-home", timezone_name="Asia/Shanghai")
+    config = tmp_path / "var/config/agents.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("""agents:
+  sample:
+    enabled: true
+    jobs:
+      sample-job:
+        politics_route: {channel: special, account: observer, target: private}
+""")
+    monkeypatch.setattr("pap.scheduler.JITTER_MAX_MINUTES", 0)
+    monkeypatch.setenv("PAP_OPENCLAW_DELIVERY_TARGET", "default")
+    now = datetime(2026, 8, 31, 7, 0, tzinfo=CST)
+    monkeypatch.setattr("pap.run._now", lambda: now)
+    sent = []
+
+    def sender(command, **kwargs):
+        sent.append(tuple(command[command.index(k) + 1] for k in
+                          ("--channel", "--account", "--target", "--message")))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    response = general + ("\n[[POLITICS]]\n" + political if political else "")
+    tick(tmp_path, now=now, sender=sender, command_runner=lambda command, **kwargs:
+         subprocess.CompletedProcess(command, 0, response, ""))
+    tick(tmp_path, now=now.replace(minute=1), sender=sender)
+    expected = []
+    if general == "news":
+        expected.append(("test-channel", "test-account", "default", general))
+    if political:
+        expected.append(("special", "observer", "private", political))
+    assert sent == expected
