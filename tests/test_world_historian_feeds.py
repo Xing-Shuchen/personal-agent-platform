@@ -178,3 +178,43 @@ def test_metadata_json_carries_summary(tmp_path):
         "SELECT metadata_json FROM sources LIMIT 1").fetchone()[0])
     assert meta["feed"] == "Example"
     assert meta["summary"] in ("Alpha", "Beta")
+
+
+def test_political_watch_rotates_and_requires_local_opt_in(tmp_path):
+    politics = feeds.politics
+    assert list(politics.watch_sources(politics.load_watch(tmp_path), 0)) == []
+    rows = [[f"{letter}.house.gov", f"Jane {letter}", "简", "A"] for letter in "abcde"]
+    watch = {"committees": rows, "cadres": True}
+    batches = [list(politics.watch_sources(watch, hour)) for hour in range(4)]
+    names = [s["name"] for batch in batches for s in batch]
+    for domain, *_ in rows:
+        assert names.count("politics/" + domain) == 1
+    assert names.count("politics/任免") == names.count("politics/中管干部") == 2
+    assert all(any("members-" in s["name"] for s in batch) for batch in batches)
+
+
+def test_political_leads_distinguish_actor_from_committee(tmp_path):
+    conn = fresh(tmp_path)
+    cfg = {"committees": [
+        ["banking.senate.gov", "Elizabeth Warren", "沃伦", "A"],
+        ["financialservices.house.gov", "Maxine Waters", "沃特斯", "A"],
+    ], "cadres": True}
+    for i, (publisher, title) in enumerate([
+        ("politics/banking.senate.gov", "Hearing on consumer loans"),
+        ("Wire", "Elizabeth Warren and Maxine Waters request bipartisan hearing"),
+        ("Wire", "Water levels in Warren County"),
+        ("Wire", "Elizabeth Warren and Maxine Waters request bipartisan hearing - Outlet"),
+        ("politics/中管干部", "某县局长接受纪律审查和监察调查"),
+        ("Wire", "国务院任免国家工作人员"),
+    ]):
+        xml = f"<rss><channel><item><title>{title}</title><link>https://example.org/{i}</link></item></channel></rss>"
+        for expected in (1, 0):
+            result = feeds.ingest_feed(conn, feed_name=publisher, feed_url="test",
+                                       fetch=lambda url: xml)
+            assert result["added"] == expected
+    results = feeds.politics.candidates(conn, cfg, 24)
+    assert len(results) == 3
+    assert [t["named"] for t in results[0]["targets"]] == [True, True]
+    assert "跨党派" in results[0]["signals"]
+    assert not next(r for r in results if r["title"].startswith("Hearing"))["targets"][0]["named"]
+    assert feeds.politics.candidates(conn, cfg, 0) == []

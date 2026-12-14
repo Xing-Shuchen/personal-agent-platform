@@ -27,6 +27,7 @@ from typing import Any, Callable
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import politics
 from db import ChronicleError, _now, repo_root, stable_id
 
 try:
@@ -257,9 +258,16 @@ def configured_rss_sources(config_path: Path | None = None) -> list[dict[str, st
 def ingest_all(conn: sqlite3.Connection, *, max_entries: int = 30,
                config_path: Path | None = None) -> dict[str, Any]:
     """Fetch every configured RSS source; failures are collected, not fatal."""
+    sources = configured_rss_sources(config_path)
     results = [ingest_feed(conn, feed_name=s["name"], feed_url=s["url"],
                            max_entries=max_entries)
-               for s in configured_rss_sources(config_path)]
+               for s in sources]
+    if config_path is None:
+        watch = politics.load_watch(repo_root())
+        for source in politics.watch_sources(watch, datetime.now().hour):
+            results.append(ingest_feed(conn, feed_name=source["name"], feed_url=source["url"],
+                                       fetch=lambda url: fetch_feed(url, timeout=8),
+                                       max_entries=max_entries))
     added = sum(r["added"] for r in results)
     errors = [r for r in results if r.get("error")]
     return {"sources_checked": len(results), "entries_added": added,
@@ -269,6 +277,8 @@ def ingest_all(conn: sqlite3.Connection, *, max_entries: int = 30,
 def recent_sources(conn: sqlite3.Connection, *, hours: int = 24,
                    limit: int = 50) -> list[dict[str, Any]]:
     """RSS-ingested sources fetched within the last ``hours``, newest first."""
+    if limit <= 0:
+        return []
     rows = conn.execute(
         """SELECT * FROM sources WHERE source_kind = 'rss'
            ORDER BY fetched_at DESC, published_at DESC LIMIT 400"""

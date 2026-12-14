@@ -10,7 +10,7 @@ import subprocess
 import re
 import time
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -499,7 +499,8 @@ def _dispatch_due_job(
         root=root,
         spec=due.spec,
         skill=due.job.skill,
-        args=due.job.args,
+        args=({**due.job.args, "split_politics": True}
+              if due.job.politics_route else due.job.args),
         trigger={
             "type": "schedule",
             # Use the same stable key emitted by due/dispatched events so
@@ -523,6 +524,27 @@ def _dispatch_due_job(
     response, _ = normalize_terminal_response(result.response)
     completed_at = _parse_time(result.completed_at) or _now()
     deadline = _delivery_deadline(due.job, completed_at) if due.job.deliver_at else None
+    # Only local configuration chooses a destination. Model output may mark
+    # the final section, never specify an account or recipient.
+    political_delivery = None
+    route = due.job.politics_route
+    if route and result.status == "success" and due.job.delivery != "local":
+        parts = re.split(r"(?m)^\s*\[\[POLITICS\]\]\s*$", response)
+        if len(parts) > 1:
+            general = parts[0].strip()
+            politics = parts[1].strip()
+            result = replace(result, response=general)
+            if (len(parts) != 2 or not politics or _requests_silence(response)
+                    or _looks_like_leaked_output(response) or _intentional_silence(politics)):
+                general = ""
+                result = replace(result, response="")
+                political_delivery = "suppressed"
+            else:
+                _queue_deferred_delivery(delivery_queue_path, run_id=result.run_id,
+                                         job_key=due.key, response=politics,
+                                         deliver_at=deadline or completed_at, **route)
+                political_delivery = "deferred"
+            response = general
     if (deadline is not None and completed_at < deadline and result.status == "success"
             and response and not _intentional_silence(response)
             and not _requests_silence(response) and not _looks_like_leaked_output(response)
@@ -552,6 +574,9 @@ def _dispatch_due_job(
     else:
         delivery = _deliver(result, due.job, target=target, channel=channel,
                             account=account, sender=sender)
+    if political_delivery:
+        delivery = (political_delivery if delivery == "silent"
+                    else f"{delivery}+politics-{political_delivery}")
     append_jsonl(run_log, {
         "event": "run.delivery",
         "run_id": result.run_id,

@@ -136,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
                                 help="max entries ingested per feed (default 30)")
     p_feeds_recent = feeds_sub.add_parser("recent",
                                           help="list recently ingested RSS entries")
+    p_feeds_recent.add_argument("--politics", action="store_true")
     p_feeds_recent.add_argument("--hours", type=int, default=24)
     p_feeds_recent.add_argument("--limit", type=int, default=50)
 
@@ -413,8 +414,15 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "entities-reclassify" else None
         )
 
-        with connect(db_path) as conn:
-            migrate(conn)
+        read_only = args.db is not None and (
+            args.command in {"search", "thread"}
+            or (args.command == "feeds" and args.feeds_command == "recent")
+        )
+        with (_readonly_connection(db_path) if read_only else connect(db_path)) as conn:
+            if read_only:
+                conn.row_factory = sqlite3.Row
+            else:
+                migrate(conn)
             if args.command == "stats":
                 _print(stats(conn))
             elif args.command == "store-bundle":
@@ -433,7 +441,14 @@ def main(argv: list[str] | None = None) -> int:
             elif args.command == "feeds" and args.feeds_command == "update":
                 _print(feeds_mod.ingest_all(conn, max_entries=args.max_entries))
             elif args.command == "feeds" and args.feeds_command == "recent":
+                extra = {}
+                if args.politics:
+                    watch = feeds_mod.politics.load_watch(feeds_mod.repo_root())
+                    if watch:
+                        extra["political_watch"] = watch
+                        extra["political_leads"] = feeds_mod.politics.candidates(conn, watch, args.hours)
                 _print({
+                    **extra,
                     "hours": args.hours,
                     "entries": feeds_mod.recent_sources(conn, hours=args.hours,
                                                         limit=args.limit),

@@ -19,3 +19,11 @@ ingestion is never interruption-worthy; `news-follow` decides what matters.
 
 This skill file remains as the job's audit trail and is validated before the
 command is launched; it is not supplied to a model.
+
+Optional local file `var/config/world-historian-politics.yaml` accepts
+`cadres: true` for senior personnel discovery and `committees` as rows such as
+`[banking.senate.gov, Elizabeth Warren, 沃伦, A]`. The rows are monitoring seeds.
+Four hourly batches use Google News RSS for committee domains and names,
+sharing the ordinary fetch, error reporting and source deduplication path.
+Use `feeds recent --politics` to include matching titles beyond the ordinary
+result limit. No file means no extra network requests.

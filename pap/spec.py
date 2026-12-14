@@ -40,6 +40,7 @@ class ProactiveJob:
     runner: str = "openclaw"
     command: list[str] | None = None
     notify: dict[str, str] | None = None
+    politics_route: dict[str, str] | None = None
     #: §40 stages a rollout: a declared job may exist, be visible and be audited
     #: while not yet scheduled. Disabling is not deleting — the declaration and
     #: its schedule stay in the spec so enabling is a one-line change.
@@ -340,11 +341,18 @@ def _apply_job_overrides(
         if job is None or not isinstance(job_config, dict):
             raise SpecError(f"{local_config}: {agent_name}: unknown job or invalid job config: {job_name!r}")
         delivery_keys = {"delivery_target", "delivery_channel", "delivery_account"}
-        unknown = set(job_config) - {"model"} - delivery_keys
+        unknown = set(job_config) - {"model", "politics_route"} - delivery_keys
         if unknown:
             raise SpecError(
                 f"{local_config}: {agent_name}: {job_name}: unknown job override keys: {sorted(unknown)}"
             )
+        if "politics_route" in job_config:
+            route = job_config["politics_route"]
+            if (job.delivery == "local" or not isinstance(route, dict)
+                    or set(route) != {"channel", "account", "target"}
+                    or not all(isinstance(v, str) and v.strip() for v in route.values())):
+                raise SpecError(f"{local_config}: {job_name}: invalid politics_route")
+            job.politics_route = route
         for key in sorted(delivery_keys):
             if key in job_config:
                 value = job_config[key]
