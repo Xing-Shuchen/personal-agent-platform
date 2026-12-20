@@ -14,6 +14,13 @@ Treat the input as a seed for an ongoing thread, not as an article title.
    authoritative source when one exists. Keep secondary reporting only when it
    adds a distinct claim or records how understanding evolved.
 3. Search the Chronicle for an existing matching thread before creating one.
+   Reuse only a thread whose current `seed_text` scope (including its latest
+   narrowing clause) actually covers the seed, and whose status is `active`
+   with priority `high`/`normal`/`low`. Never append to `background` or
+   `closed` threads on your own initiative — only when the user explicitly
+   names that thread in the current request (2026-12-21 audit rule). If the
+   matching thread is background/closed or its scope no longer fits, create a
+   new thread or report the mismatch instead of widening it.
 4. Separate source observations, claims, event facts, and open questions.
    Preserve `occurred_at`, `reported_at`, and `observed_at` separately; use
    `null` and an explicit precision when the occurrence time is unknown.
