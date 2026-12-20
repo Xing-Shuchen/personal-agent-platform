@@ -319,12 +319,17 @@ def _print_lifecycle_candidates(conn: sqlite3.Connection, args: argparse.Namespa
     )
     aggregate: dict[str, dict[str, Any]] = {}
     for thread_id, title, priority, occurred_at, observed_at, reported_at in rows:
-        latest = max(
-            (parsed for parsed in (_lifecycle_timestamp(occurred_at),
-                                   _lifecycle_timestamp(observed_at),
-                                   _lifecycle_timestamp(reported_at)) if parsed is not None),
-            default=None,
-        )
+        stamps = [parsed for parsed in (_lifecycle_timestamp(occurred_at),
+                                        _lifecycle_timestamp(observed_at),
+                                        _lifecycle_timestamp(reported_at))
+                  if parsed is not None]
+        # Future-dated timestamps (e.g. a scheduled meeting stored with
+        # occurred_at tomorrow) are not evidence of recent activity: exclude
+        # them from freshness so they cannot freeze the idle clock. If every
+        # stamp is future, fall back to the earliest one so the thread stays
+        # fresh until that date passes (2026-12-21 scope audit, user-approved).
+        past = [stamp for stamp in stamps if stamp <= now]
+        latest = max(past) if past else (min(stamps) if stamps else None)
         current = aggregate.setdefault(
             thread_id, {"title": title, "priority": priority, "last": None})
         if latest is not None and (current["last"] is None or latest > current["last"]):

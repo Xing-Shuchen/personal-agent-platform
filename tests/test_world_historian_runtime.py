@@ -365,3 +365,47 @@ def test_lifecycle_candidates_apply_stale_thresholds_and_priority_rules(tmp_path
         "CLOSE\tno-event\tNo event\n"
         "DEMOTE\tnormal-stale\tNormal stale\tlow\n"
     )
+
+
+def test_lifecycle_candidates_exclude_future_timestamps(tmp_path):
+    """Future-dated events must not freeze the idle clock (2026-12-21 audit).
+
+    A scheduled future event (occurred_at tomorrow) is excluded from
+    freshness; a thread whose only stamps are future stays fresh until that
+    date passes instead of being closed.
+    """
+    db = tmp_path / "chronicle.sqlite"
+    bundle = tmp_path / "future.json"
+    bundle.write_text(json.dumps({
+        "threads": [
+            {"id": "future-occurred", "title": "Future occurred", "status": "active",
+             "priority": "normal"},
+            {"id": "future-observed", "title": "Future observed", "status": "active",
+             "priority": "normal"},
+            {"id": "only-future", "title": "Only future", "status": "active",
+             "priority": "normal"},
+        ],
+        "events": [
+            {"id": "scheduled-meeting", "summary": "Regulator will meet banks",
+             "occurred_at": "2026-09-22", "occurred_at_precision": "day",
+             "observed_at": "2026-09-09T00:00:00",
+             "thread_refs": ["future-occurred"]},
+            {"id": "bad-observation", "summary": "Observation stamped in the future",
+             "occurred_at": "2026-09-01", "occurred_at_precision": "day",
+             "observed_at": "2026-09-30T00:00:00",
+             "thread_refs": ["future-observed"]},
+            {"id": "future-only-event", "summary": "Announced summit",
+             "occurred_at": "2026-09-22", "occurred_at_precision": "day",
+             "observed_at": "2026-09-22T00:00:00",
+             "thread_refs": ["only-future"]},
+        ],
+    }), encoding="utf-8")
+    stored = run_runtime(db, "store-bundle", "--json", str(bundle))
+    assert stored.returncode == 0, stored.stderr
+
+    result = run_runtime(db, "lifecycle-candidates", "--now", "2026-09-17T00:00:00")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        "DEMOTE\tfuture-observed\tFuture observed\tlow\n"
+        "DEMOTE\tfuture-occurred\tFuture occurred\tlow\n"
+    )
