@@ -1,6 +1,6 @@
 ---
 name: compiler-hpc-brief
-description: 按三段式流水线生成每日 AI 编译器与大模型高性能计算软件栈简报：执行代理搜集核验过去 24 小时科技报道并产出结构化语料，调用 agy CLI oneshot 模式生成简体中文简报正文，再由执行代理核验链接与格式后归档到 Obsidian vault 并投递。
+description: 按三段式流水线生成每日 AI 编译器与大模型高性能计算软件栈简报：执行代理搜集核验过去 24 小时科技报道并产出结构化语料，调用 OpenClaw agent（模型 qwen/qwen4-max）生成简体中文简报正文，再由执行代理核验链接与格式后归档到 Obsidian vault 并投递。
 ---
 
 # AI 编译器与大模型高性能计算软件栈简报
@@ -8,10 +8,10 @@ description: 按三段式流水线生成每日 AI 编译器与大模型高性能
 本技能采用**三段式流水线**生成面向技术从业者的简洁中文简报，分工明确：
 
 1. **阶段一（执行代理）**：搜集、核验并去重大致过去 24 小时内各方科技报道中涉及 AI 编译器与大模型高性能计算软件栈的重要新闻，产出结构化语料文件；
-2. **阶段二（`agy` oneshot）**：执行代理调用 `scripts/agy_brief.py`，将本技能规范与结构化语料打包送入 `agy` CLI 的非交互 `--print` 模式，由 `agy` 生成简体中文简报正文；
-3. **阶段三（执行代理）**：核验 `agy` 生成的简报正文、按归档 SOP 落盘并同步到 Obsidian vault，最后完成投递。
+2. **阶段二（OpenClaw agent，qwen/qwen4-max）**：执行代理调用 `scripts/openclaw_brief.py`，将本技能规范与结构化语料打包，通过 `openclaw agent --agent compiler-news --model qwen/qwen4-max`（独立 session-key 的一次性回合）生成简体中文简报正文；
+3. **阶段三（执行代理）**：核验阶段二生成的简报正文、按归档 SOP 落盘并同步到 Obsidian vault，最后完成投递。
 
-**硬性边界**：简报正文一律由阶段二的 `agy` oneshot 生成，执行代理不得自行撰写简报正文（仅在生成或归档失败时按规则输出失败说明行）。选题以科技媒体视角为先：关注行业与技术层面的重要进展，而不是仓库级的细碎动态。只做新闻搜集与筛选，不把普通产品宣传或泛 AI 热点写入简报。
+**硬性边界**：简报正文一律由阶段二的 OpenClaw agent 生成，执行代理不得自行撰写简报正文（仅在生成或归档失败时按规则输出失败说明行）。选题以科技媒体视角为先：关注行业与技术层面的重要进展，而不是仓库级的细碎动态。只做新闻搜集与筛选，不把普通产品宣传或泛 AI 热点写入简报。
 
 ## 信息范围
 
@@ -53,37 +53,38 @@ description: 按三段式流水线生成每日 AI 编译器与大模型高性能
    - `labels`：结论属性标签数组（如 `["厂商数据"]`、`["论文结果"]`，无则 `[]`）；
    - `cross_check_url`（可选）：交叉核验来源的原始链接。
 
-   若过去 24 小时内无合格候选，写入空数组 `[]` 传入阶段二，由 `agy` 按规范生成无重大进展简报。**该语料文件是阶段二生成简报的唯一事实来源。**
+   若过去 24 小时内无合格候选，写入空数组 `[]` 传入阶段二，按规范生成无重大进展简报。**该语料文件是阶段二生成简报的唯一事实来源。**
 
 网页工具返回的完整搜索结果或原文不得原样连续堆叠进上下文。候选不足 5 条时宁可少报；候选达到 15 条、或已经覆盖三个方向后立即停止搜索。不要扫描整个 home、repo、日志目录或历史会话来补充背景。
 
-## 阶段二：agy oneshot 生成简报文本（执行代理调用 runner）
+## 阶段二：OpenClaw agent 生成简报文本（执行代理调用 runner）
 
-执行代理不得自行撰写简报正文，必须调用本 skill 随附的 `scripts/agy_brief.py`，将本技能规范（`SKILL.md`）与阶段一产出的结构化语料打包送入 `agy` CLI 的非交互 `--print` 模式生成简报文本（默认模型 `gemini-4-neon-high`）：
+执行代理不得自行撰写简报正文，必须调用本 skill 随附的 `scripts/openclaw_brief.py`，将本技能规范（`SKILL.md`）与阶段一产出的结构化语料打包，送入 OpenClaw agent 的一次性回合生成简报文本（默认模型 `qwen/qwen4-max`，默认 agent `compiler-news`）：
 
 ```bash
-python3 "${PAP_ROOT:?未配置}/agents/compiler-news/profile/skills/compiler-hpc-brief/scripts/agy_brief.py" \
+python3 "${PAP_ROOT:?未配置}/agents/compiler-news/profile/skills/compiler-hpc-brief/scripts/openclaw_brief.py" \
   --corpus-file "<语料 JSON 临时文件>" \
   --date "YYYY-MM-DD" \
-  --model "gemini-4-neon-high" \
+  --model "qwen/qwen4-max" \
   --timeout 600
 ```
 
-- `--skill-file` 默认取脚本同目录上一级的 `SKILL.md`；`--out-dir` 默认自动创建临时运行目录；若从已安装的 OpenClaw skill 执行且没有 `PAP_ROOT`，使用本 `SKILL.md` 同目录下 `scripts/agy_brief.py` 的实际路径，不得猜测 checkout 路径。
-- runner 退出时会打印 `AGY_RUN_DIR`、`AGY_RESULT`、`AGY_MANIFEST`、`AGY_EXIT_CODE` 等产物指引；运行目录中的 `prompt.md`、`result.md`、`stderr.log`、`manifest.json` 保留供阶段三核验。
+- 生成走 `openclaw agent --agent compiler-news --session-key <一次性> --message-file prompt.md --model qwen/qwen4-max --thinking off`，stdout 即简报正文；脚本会剥掉 `OPENCLAW_SHELL`/`OPENCLAW_CLI` 等 exec 标记以免被网关拒绝，并强制 `HOME` 为真实用户主目录。
+- `--skill-file` 默认取脚本同目录上一级的 `SKILL.md`；`--out-dir` 默认自动创建临时运行目录；若从已安装的 OpenClaw skill 执行且没有 `PAP_ROOT`，使用本 `SKILL.md` 同目录下 `scripts/openclaw_brief.py` 的实际路径，不得猜测 checkout 路径。
+- runner 退出时会打印 `BRIEF_RUN_DIR`、`BRIEF_RESULT`、`BRIEF_MANIFEST`、`BRIEF_EXIT_CODE` 等产物指引；运行目录中的 `prompt.md`、`result.md`、`stderr.log`、`manifest.json` 保留供阶段三核验。
 - **失败与重试**：runner 失败（非零退出、空输出或超时）时最多重试一次；若重试后仍失败，停止归档，按失败处理直接输出简报标题、检索窗口与 `简报生成失败：<原因>`，不得静默（不得返回 `NO_REPLY`），也不得改为执行代理自己撰写简报正文。
 
-## 筛选与排序（打包给 agy 的生成规范）
+## 筛选与排序（打包给生成器的规范）
 
-> 本节与下方「输出格式」两节是打包给 `agy` 的生成规范，由 `scripts/agy_brief.py` 随 prompt 原样传入。
+> 本节与下方「输出格式」两节是打包给生成器的规范，由 `scripts/openclaw_brief.py` 随 prompt 原样传入。
 
 目标筛选 5 至 15 条，按新闻价值、技术影响与可信度排序，并兼顾编译器、推理训练栈和互连集群，不要求为了领域均衡而保留低价值消息。仓库级细碎变动即使技术上成立，也不因凑数而收录。宁缺毋滥：有重大进展但不足 5 条时只报告实际条目，不得用次要消息凑数；完全没有重大进展时也必须输出简报标题、检索窗口和「过去 24 小时暂无重大进展」，不能返回 `NO_REPLY` 或其他静默标记。
 
 优先级依次为：多家可信科技媒体报道的重大进展或项目官方重大发布；其次是权威技术博客与原始论文；社区讨论仅作发现线索，不单独作为收录依据。对厂商自报的性能结论明确注明“厂商数据”；对论文中尚未复现的结论明确注明“论文结果”。
 
-## 输出格式（打包给 agy 的生成规范）
+## 输出格式（打包给生成器的规范）
 
-> 本节由 `scripts/agy_brief.py` 随 prompt 原样传入 `agy`，生成结果须严格遵守以下格式与固定结尾行。
+> 本节由 `scripts/openclaw_brief.py` 随 prompt 原样传入，生成结果须严格遵守以下格式与固定结尾行。
 
 只输出简体中文，不写搜集过程、搜索词、候选列表或免责声明。简报使用以下结构：
 
@@ -108,13 +109,13 @@ AI 编译器与高性能计算软件栈简报｜YYYY-MM-DD
 
 ## 阶段三：核验、归档与投递（执行代理）
 
-1. **核验 `agy` 输出**：读取阶段二 `AGY_RESULT` 指向的 `result.md`，逐项核验：
+1. **核验阶段二输出**：读取阶段二 `BRIEF_RESULT` 指向的 `result.md`，逐项核验：
    - 标题格式严格为 `AI 编译器与高性能计算软件栈简报｜YYYY-MM-DD`（与本次检索窗口日期一致）；
    - 条目格式符合 `- **标题**：一句话说明它为何重要。来源：[原文标题｜机构或站点](原文链接)`（无重大进展时含检索窗口与「过去 24 小时暂无重大进展」）；
    - 固定结尾行 `——回复条目主题，即可让 World Historian 开始长期追踪。` 逐字存在；
    - 所有来源链接必须原样出自阶段一语料文件中的 `url` 或 `cross_check_url`，不得虚构或改写链接；
    - 文中数字、版本号、测试语境及「厂商数据」「论文结果」等标签必须与语料文件一致。
-   发现任一违规时，可将具体违规证据通过 `--retry-note` 传入 `scripts/agy_brief.py` 重跑一次 runner；重跑后仍违规则停止归档，按阶段二失败处理输出标题、检索窗口与 `简报生成失败：<原因>`，不得自行改写或代写简报正文。
+   发现任一违规时，可将具体违规证据通过 `--retry-note` 传入 `scripts/openclaw_brief.py` 重跑一次 runner；重跑后仍违规则停止归档，按阶段二失败处理输出标题、检索窗口与 `简报生成失败：<原因>`，不得自行改写或代写简报正文。
 2. **归档与 vault 同步**：核验通过后，将 `result.md` 原样作为完整简报正文临时文件，严格按下方「落盘归档与 vault 同步」整节执行。
 3. **投递**：归档与同步完成后（若归档或同步失败，按「失败处理」在正文末尾追加失败说明行），由执行代理负责投递——定时任务走 PAP 既有投递路径输出最终正文；交互触发时直接把最终正文发送给用户。
 
