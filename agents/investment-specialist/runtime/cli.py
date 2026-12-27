@@ -338,14 +338,14 @@ def cmd_ingest_claims(args: argparse.Namespace) -> int:
             "doc_id": doc_id,
             "claims": results,
             "gate": gate_result,
-            "inbox_p0": bool(document.get("source_channel") == "pdf_inbox"
-                             and gate_result and gate_result.get("allowed")),
+            "inbox_p0": False,
         }
         # inbox 手动投递的新研报完成拆解 → P0（SPEC §6.3 第二层）。
         if document.get("source_channel") == "pdf_inbox":
             canonical_ids = sorted({item["canonical_id"] for item in results})
-            p0 = signal_gate.candidate_from_inbox_report(canonical_ids, date.today().isoformat())
+            p0 = signal_gate.candidate_from_inbox_report(canonical_ids, date.today().isoformat(), doc_id=doc_id)
             output["inbox_gate"] = signal_gate.evaluate(conn, p0)
+            output["inbox_p0"] = bool(output["inbox_gate"]["allowed"])
         _emit_paplog("ingest_claims", {"doc_id": doc_id, "claims": len(results)})
         _print_json(output, pretty=args.pretty)
         return 0

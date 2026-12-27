@@ -49,10 +49,14 @@ class SignalCandidate:
     dedupe_key: str | None = None
     watch_tier: str | None = None
     details: dict[str, Any] = field(default_factory=dict)
+    doc_id: str | None = None
 
     @property
     def signal_key(self) -> str:
-        return f"{SignalKeyPrefix}:{self.canonical_id}:{self.signal_name}"
+        # Market alerts cool down by symbol and signal. Separate reports
+        # are independent even if they move the same forecast on the same day.
+        key = f"{SignalKeyPrefix}:{self.canonical_id}:{self.signal_name}"
+        return f"{key}:{self.doc_id}" if self.doc_id else key
 
     @property
     def priority(self) -> int | None:
@@ -134,6 +138,9 @@ def candidate_from_claim(
     instrument: dict[str, Any], claim_result: dict[str, Any]
 ) -> SignalCandidate | None:
     """研报预期差候选：holding/core 且实质变动才升 P1；INLINE 静默落库。"""
+    doc_id = claim_result.get("doc_id")
+    if not isinstance(doc_id, str) or not doc_id.strip():
+        raise ValueError("report signal requires doc_id")
     verdict = claim_result.get("delta_verdict")
     canonical_id = instrument["canonical_id"]
     tier = str(instrument.get("watch_tier") or "watch")
@@ -142,12 +149,12 @@ def candidate_from_claim(
         return SignalCandidate(
             canonical_id=canonical_id, signal_name=f"CLAIM_{verdict}",
             trade_date=trade_date, level="P1", watch_tier=tier,
-            dedupe_key=f"invest:{canonical_id}:{claim_result.get('doc_id')}:{verdict}",
+            doc_id=doc_id, dedupe_key=f"invest:{canonical_id}:{doc_id}:{verdict}",
             details={"eps_delta_pct": claim_result.get("eps_delta_pct"),
                      "compared_fy_year": claim_result.get("compared_fy_year")},
         )
     return SignalCandidate(
-        canonical_id=canonical_id, signal_name=f"CLAIM_{verdict or 'UNKNOWN'}",
+        canonical_id=canonical_id, signal_name=f"CLAIM_{verdict or 'UNKNOWN'}", doc_id=doc_id,
         trade_date=trade_date, level=None, watch_tier=tier,
     )
 
@@ -170,13 +177,13 @@ def candidate_from_disclosure(
     )
 
 
-def candidate_from_inbox_report(canonical_ids: Sequence[str], trade_date: str) -> list[SignalCandidate]:
+def candidate_from_inbox_report(canonical_ids: Sequence[str], trade_date: str, *, doc_id: str) -> list[SignalCandidate]:
     """inbox 手动投递的新研报完成拆解 → P0（用户主动投递即最高意愿）。"""
     return [
         SignalCandidate(
             canonical_id=canonical_id, signal_name="INBOX_REPORT_READY",
             trade_date=trade_date, level="P0",
-            dedupe_key=f"invest:{canonical_id}:inbox-report:{trade_date}",
+            doc_id=doc_id, dedupe_key=f"invest:{canonical_id}:inbox-report:{doc_id}",
         )
         for canonical_id in canonical_ids
     ]
@@ -360,8 +367,8 @@ def evaluate(
         entry["dedupe_key"] = dedupe_key
         entry["gate"] = {"allowed": bool(decision.get("allowed")),
                          "reason": decision.get("reason")}
-        record_cooldown(conn, candidate, cooldown_days=cooldown_days)
-        if decision.get("allowed"):
+        if decision.get("allowed") is True:
+            record_cooldown(conn, candidate, cooldown_days=cooldown_days)
             result["allowed"].append(entry)
             _emit_paplog("signal.allowed", entry)
         else:

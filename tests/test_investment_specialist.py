@@ -1580,3 +1580,52 @@ def test_zulu_publication_wins_over_a_later_local_ingest_time():
                   published_at="2024-09-03T23:59:59Z")
     after = dict(before, doc_id="after", published_at="2026-09-03T10:00:00+00:00", fy1_eps_est=99)
     assert cd_mod.pick_baseline(focus, [before, after], 2027)["eps"] == 1
+
+
+def test_denied_signal_only_enters_local_cooldown_after_permission(conn):
+    candidate = _make_candidate(conn, signal="VOL_BREAKOUT_UP", trade_date="2026-12-02", level="P1")
+    results = iter([False, True])
+    def evaluate():
+        return sg_mod.evaluate(conn, [candidate], dismissed_entries=[],
+                               decide=lambda *a, **kw: {"allowed": next(results), "reason": "test"})
+    assert evaluate()["suppressed"][0]["reason"] == "gate-denied: test"
+    assert not conn.execute("SELECT 1 FROM signal_cooldowns").fetchone()
+    assert evaluate()["allowed"]
+    assert evaluate()["suppressed"][0]["reason"] == "cooldown"
+
+
+def test_two_published_reports_same_direction_are_independent_but_replay_is_silent(report_ledger):
+    conn, _, publish = report_ledger
+    cid = "CN:600000"
+    db_mod.upsert_instrument(conn, cid, watch_tier="holding")
+    first = publish("base", [_report_claim(cid, 4)], published="2025-10-01T12:00:00Z")["json"]
+    assert first["inbox_p0"] and not first["gate"]["allowed"]
+    for n, (doc_id, eps) in enumerate([("second", 2), ("third", 1)], 2):
+        out = publish(doc_id, [_report_claim(cid, eps)], published=f"2025-10-0{n}T12:00:00Z")["json"]
+        assert out["claims"][0]["delta_verdict"] == "DOWNGRADE"
+        for gate in ("gate", "inbox_gate"):
+            entry, = out[gate]["allowed"]
+            assert doc_id in entry["dedupe_key"]
+        replay = publish(doc_id, [_report_claim(cid, eps)])["json"]
+        assert not replay["inbox_p0"]
+        for gate in ("gate", "inbox_gate"):
+            assert replay[gate]["suppressed"][0]["reason"] == "cooldown"
+
+
+def test_report_candidate_requires_real_document_identity():
+    for value in (None, "", " "):
+        with pytest.raises(ValueError, match="doc_id"):
+            sg_mod.candidate_from_claim({"canonical_id": "CN:600000", "watch_tier": "holding"},
+                                        {"doc_id": value, "delta_verdict": "UPGRADE"})
+
+
+def test_inbox_flag_is_false_when_only_the_ordinary_gate_allows(report_ledger, monkeypatch):
+    conn, _, publish = report_ledger
+    cid = "CN:600000"
+    db_mod.upsert_instrument(conn, cid, watch_tier="holding")
+    monkeypatch.setattr(sg_mod, "_default_decide",
+                        lambda key, *a, **kw: {"allowed": "inbox-report" not in key, "reason": "test"})
+    publish("initial", [_report_claim(cid, 4)], published="2025-10-01T12:00:00Z")
+    data = publish("next", [_report_claim(cid, 2)], published="2025-10-02T12:00:00Z")["json"]
+    assert data["gate"]["allowed"] and not data["inbox_gate"]["allowed"]
+    assert data["inbox_p0"] is False
