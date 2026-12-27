@@ -100,3 +100,54 @@ def test_broken_image_still_produces_review_and_the_next_page(scans, tmp_path):
     assert [p["processing_status"] for p in cli.read_jsonl(folder / "pages.jsonl")] == ["failed", "processed"]
     assert cli.read_jsonl(folder / "failures.jsonl")[0]["reason_code"] == "unsupported_input"
     assert (folder / "review.html").is_file()
+
+
+@pytest.mark.parametrize("stage", [
+    "to_source_line", "group_adjacent", "collect_annotations",
+    "collect_brackets", "_overlay", "bad_group", "missing_crop",
+])
+def test_page_failure_publishes_no_dangling_evidence(scans, monkeypatch, stage):
+    selected = {"reading_order": 1, "bbox": [10, 12, 90, 26],
+                "underlines": [{"bbox": [14, 27, 87, 30]}]}
+    candidate = {"reason": "ambiguous", "candidate_lines": [0],
+                 "mark": {"bbox": [32, 40, 98, 44]}}
+    monkeypatch.setattr(cli, "text_lines", lambda *a: ([selected], []))
+    monkeypatch.setattr(cli, "associate", lambda *a: ([selected], [candidate]))
+    operation = "group_adjacent" if stage in {"bad_group", "missing_crop"} else stage
+    original = getattr(cli, operation)
+    attempts = []
+
+    def interrupt(*args):
+        result = original(*args)
+        attempts.append(1)
+        if len(attempts) == 1:
+            if stage == "bad_group":
+                result[0]["line_ids"].append("unknown")
+            elif stage == "missing_crop":
+                result[0]["evidence_crop"] = "crops/missing.png"
+            else:
+                raise RuntimeError("interrupted")
+        return result
+
+    monkeypatch.setattr(cli, operation, interrupt)
+    entry = {"rotation": 0, "annotation_regions": [{"bbox": [14, 45, 84, 93]}],
+             "bracket_regions": [{"bbox": [4, 8, 105, 47], "start": [13, 9], "end": [89, 39]}]}
+    code, folder = scans(entry, entry)
+    assert code == 1
+    failed, done = cli.read_jsonl(folder / "pages.jsonl")
+    assert failed["processing_status"] == "failed" and failed["selected_line_count"] == 0
+    assert done["processing_status"] == "processed"
+    failures = cli.read_jsonl(folder / "failures.jsonl")
+    assert failures[0]["page_id"] == failed["page_id"]
+    assert not any("line_id" in item for item in failures)
+    assert not list(folder.rglob(f"{failed['page_id']}*"))
+    assert not list(folder.glob(".page-*"))
+    for name in ("lines", "groups", "annotations", "brackets", "review_candidates"):
+        records = cli.read_jsonl(folder / f"{name}.jsonl")
+        assert records and {r["page_id"] for r in records} == {done["page_id"]}
+        for row in records:
+            if "evidence_crop" in row:
+                assert (folder / row["evidence_crop"]).is_file()
+    line_ids = {line["line_id"] for line in cli.read_jsonl(folder / "lines.jsonl")}
+    assert line_ids == {line for group in cli.read_jsonl(folder / "groups.jsonl")
+                        for line in group["line_ids"]}

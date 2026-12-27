@@ -9,6 +9,7 @@ import platform
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -206,10 +207,60 @@ def _overlay(working, page: dict, lines: list[dict], review_candidates: list[dic
         cv2.rectangle(image, (a, b), (c - 1, d - 1), (180, 180, 0), 3)
     path = output / "overlays" / f'{page["page_id"]}.jpg'
     path.parent.mkdir(exist_ok=True)
-    cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 85]):
+        raise OSError("could not write page overlay")
     clean = output / "pages" / f'{page["page_id"]}.jpg'
     clean.parent.mkdir(exist_ok=True)
-    cv2.imwrite(str(clean), working, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    if not cv2.imwrite(str(clean), working, [cv2.IMWRITE_JPEG_QUALITY, 88]):
+        raise OSError("could not write rotated page")
+
+
+_ARTIFACT_DIRS = ("crops", "overlays", "pages", "debug", "annotations", "brackets")
+
+
+@contextmanager
+def _page_artifacts(output: Path):
+    """Stage crops and debug files until the complete page has been validated."""
+    with tempfile.TemporaryDirectory(dir=output, prefix=".page-") as name:
+        staging = Path(name)
+        for subdir in _ARTIFACT_DIRS:
+            (staging / subdir).mkdir()
+        yield staging
+        published = []
+        try:
+            for artifact in staging.glob("*/*"):
+                target = output / artifact.relative_to(staging)
+                if target.exists():
+                    raise ValueError(f"duplicate page artifact: {target.name}")
+                artifact.rename(target)
+                published.append(target)
+        except BaseException:
+            for target in published:
+                target.unlink(missing_ok=True)
+            raise
+
+
+def _validate_page(page_id: str, staging: Path, lines: list[dict], groups: list[dict],
+                   annotations: list[dict], reviews: list[dict], failures: list[dict]) -> None:
+    for record in (*lines, *groups, *annotations, *reviews, *failures):
+        if record["page_id"] != page_id:
+            raise ValueError("record belongs to another page")
+        for key in ("text_crop", "evidence_crop", "evidence_path"):
+            if record.get(key):
+                path = staging / record[key]
+                if not path.resolve().is_relative_to(staging.resolve()) or not path.is_file() or not path.stat().st_size:
+                    raise ValueError(f"missing page evidence: {record[key]}")
+    by_line = {line["line_id"]: line["group_id"] for line in lines}
+    if len(by_line) != len(lines) or len({g["group_id"] for g in groups}) != len(groups):
+        raise ValueError("duplicate line or group")
+    seen = set()
+    for group in groups:
+        for line_id in group["line_ids"]:
+            if line_id in seen or line_id not in by_line or by_line[line_id] != group["group_id"]:
+                raise ValueError(f"invalid group reference: {line_id}")
+            seen.add(line_id)
+    if seen != by_line.keys() or any(f["line_id"] not in seen for f in failures if "line_id" in f):
+        raise ValueError("unlinked page evidence")
 
 
 def run(config_path: Path, limit: int | None = None,
@@ -244,7 +295,7 @@ def run(config_path: Path, limit: int | None = None,
     output_root = Path(config.get("output_dir") or root / "output")
     output = output_root / run_id
     output.mkdir(parents=True, exist_ok=False)
-    for subdir in ("crops", "overlays", "pages", "debug", "annotations", "brackets"):
+    for subdir in _ARTIFACT_DIRS:
         (output / subdir).mkdir()
     write_json(output / "epub-index.json", index.export() if index else None)
     all_lines, all_groups, all_annotations, all_brackets, reviews, failures = [], [], [], [], [], []
@@ -260,6 +311,7 @@ def run(config_path: Path, limit: int | None = None,
                   if k not in {"source_path", "auto_rotation", "auto_roi"}}
         record.update({"processing_status": "processing", "selected_line_count": 0,
                        "issues": [], "page_number": _empty_page_number()})
+        page_failures = []
         stage = "input"
         try:
             if page["input_error"]:
@@ -322,8 +374,8 @@ def run(config_path: Path, limit: int | None = None,
                         lambda: detect_page_number(working, detections, ocr, page, number_options))
                 except Exception as exc:
                     record["issues"].append("page_number_error")
-                    failures.append({"stage": "page_number", "reason_code": "page_number_error",
-                                     "page_id": page["page_id"], "detail": str(exc)})
+                    page_failures.append({"stage": "page_number", "reason_code": "page_number_error",
+                                          "page_id": page["page_id"], "detail": str(exc)})
             page_reviews = []
             for item in candidate_reviews:
                 page_reviews.append({"page_id": page["page_id"],
@@ -336,67 +388,80 @@ def run(config_path: Path, limit: int | None = None,
                                     {"reading_order": line_geometry[i]["reading_order"],
                                     "bbox": bbox_to_source(line_geometry[i]["bbox"], page)}
                                     for i in item["candidate_lines"]]})
-            reviews.extend(page_reviews)
-            page_lines = []
-            for item in selected:
-                line = to_source_line(item, page, working, source, output)
-                input_crop = line.pop("_text_crop_working")
-                try:
-                    crop_key = _cache_key({"image_sha256": hashlib.sha256(
-                        input_crop.tobytes()).hexdigest(), "shape": input_crop.shape,
-                        "rec_model": ocr.hashes["recognition"], "code": ocr_code})
-                    cached, hit = _cached_json(cache_root / "ocr" / f"{crop_key}.json",
-                        lambda: dict(zip(("text", "score"), ocr.recognize(input_crop))))
-                    ocr_hits += int(hit)
-                    raw, score = cached["text"], cached["score"]
-                    line.update({"ocr_raw": raw, "ocr_score": score,
-                                 "ocr_attempts": [{"text": raw, "score": score,
-                                     "model": ocr.rec_name,
-                                     "input": line["text_crop"],
-                                     "preprocessing": "none"}],
-                                 "text_effective": raw, "text_basis": "visual_ocr",
-                                 "match_status": "grouped", "review_status": "unreviewed"})
-                except Exception as exc:
-                    line.update({"ocr_raw": "", "ocr_score": None,
-                                 "ocr_attempts": [{"error": str(exc)}],
-                                 "candidate_text": None, "corrected_text": None,
-                                 "text_effective": "", "match_status": "ocr_failed",
-                                 "review_status": "unreviewed", "epub_match": None,
-                                 "edits": [], "review_reasons": ["ocr_error"]})
-                    failures.append({"stage": "ocr", "reason_code": "ocr_error",
-                                     "page_id": page["page_id"], "line_id": line["line_id"],
-                                     "evidence_path": line["evidence_crop"],
-                                     "detail": str(exc)})
-                page_lines.append(line)
-            page_groups = group_adjacent(page_lines, selected, working, page, output,
-                                         index, config.get("alignment", {}))
-            group_by_line = {line_id: group["group_id"] for group in page_groups
-                             for line_id in group["line_ids"]}
-            for line in page_lines:
-                line["group_id"] = group_by_line[line["line_id"]]
-            all_groups.extend(page_groups)
-            page_annotations = collect_annotations(working, page, output, ocr)
-            all_annotations.extend(page_annotations)
-            page_brackets = collect_brackets(working, page, output, line_geometry,
-                                            ocr, index, config.get("alignment", {}))
-            for bracket in page_brackets:
-                all_lines.extend(bracket.pop("line_records"))
-                all_groups.append(bracket)
-            all_brackets.extend(page_brackets)
-            _overlay(working, page, selected, candidate_reviews,
-                     record["page_number"], output, page_annotations, page_brackets)
-            write_json(output / "debug" / f'{page["page_id"]}.json', {
-                "coordinate_space": "working_crop_rotated",
-                "detections": detections, "rejected_boxes": rejected_boxes,
-                "underline_candidates": marks, "association_reviews": candidate_reviews})
+            with _page_artifacts(output) as staging:
+                stage = "lines"
+                page_lines = []
+                for item in selected:
+                    line = to_source_line(item, page, working, source, staging)
+                    input_crop = line.pop("_text_crop_working")
+                    try:
+                        crop_key = _cache_key({"image_sha256": hashlib.sha256(
+                            input_crop.tobytes()).hexdigest(), "shape": input_crop.shape,
+                            "rec_model": ocr.hashes["recognition"], "code": ocr_code})
+                        cached, hit = _cached_json(cache_root / "ocr" / f"{crop_key}.json",
+                            lambda: dict(zip(("text", "score"), ocr.recognize(input_crop))))
+                        ocr_hits += int(hit)
+                        raw, score = cached["text"], cached["score"]
+                        line.update({"ocr_raw": raw, "ocr_score": score,
+                                     "ocr_attempts": [{"text": raw, "score": score,
+                                         "model": ocr.rec_name,
+                                         "input": line["text_crop"],
+                                         "preprocessing": "none"}],
+                                     "text_effective": raw, "text_basis": "visual_ocr",
+                                     "match_status": "grouped", "review_status": "unreviewed"})
+                    except Exception as exc:
+                        line.update({"ocr_raw": "", "ocr_score": None,
+                                     "ocr_attempts": [{"error": str(exc)}],
+                                     "candidate_text": None, "corrected_text": None,
+                                     "text_effective": "", "match_status": "ocr_failed",
+                                     "review_status": "unreviewed", "epub_match": None,
+                                     "edits": [], "review_reasons": ["ocr_error"]})
+                        page_failures.append({"stage": "ocr", "reason_code": "ocr_error",
+                                              "page_id": page["page_id"], "line_id": line["line_id"],
+                                              "evidence_path": line["evidence_crop"],
+                                              "detail": str(exc)})
+                    page_lines.append(line)
+                stage = "groups"
+                page_groups = group_adjacent(page_lines, selected, working, page, staging,
+                                             index, config.get("alignment", {}))
+                group_by_line = {line_id: group["group_id"] for group in page_groups
+                                 for line_id in group["line_ids"]}
+                for line in page_lines:
+                    line["group_id"] = group_by_line[line["line_id"]]
+                stage = "annotations"
+                page_annotations = collect_annotations(working, page, staging, ocr)
+                stage = "brackets"
+                page_brackets = collect_brackets(working, page, staging, line_geometry,
+                                                ocr, index, config.get("alignment", {}))
+                underline_count = len(page_lines)
+                for bracket in page_brackets:
+                    page_lines.extend(bracket.pop("line_records"))
+                    page_groups.append(bracket)
+                stage = "overlay"
+                _overlay(working, page, selected, candidate_reviews,
+                         record["page_number"], staging, page_annotations, page_brackets)
+                write_json(staging / "debug" / f'{page["page_id"]}.json', {
+                    "coordinate_space": "working_crop_rotated",
+                    "detections": detections, "rejected_boxes": rejected_boxes,
+                    "underline_candidates": marks, "association_reviews": candidate_reviews})
+                stage = "publish"
+                _validate_page(page["page_id"], staging, page_lines, page_groups,
+                               page_annotations, page_reviews, page_failures)
             all_lines.extend(page_lines)
-            record["selected_line_count"] = (len(page_lines) +
-                                             sum(len(item["line_ids"]) for item in page_brackets))
-            record["underline_line_count"] = len(page_lines)
+            all_groups.extend(page_groups)
+            all_annotations.extend(page_annotations)
+            all_brackets.extend(page_brackets)
+            reviews.extend(page_reviews)
+            failures.extend(page_failures)
+            record["selected_line_count"] = len(page_lines)
+            record["underline_line_count"] = underline_count
             record["bracket_group_count"] = len(page_brackets)
             record["processing_status"] = "processed"
         except Exception as exc:
             record["processing_status"] = "failed"
+            record["page_number"] = _empty_page_number()
+            failures.extend({key: value for key, value in item.items()
+                             if key not in {"line_id", "evidence_path"}} for item in page_failures)
             reason = "unsupported_input" if page.get("input_error") else "processing_error"
             record["issues"].append(reason)
             failures.append({"stage": stage, "reason_code": reason, "scan_index": page["scan_index"],
