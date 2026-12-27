@@ -71,7 +71,7 @@ Procedure:
 7. Create a stable dedupe key from the two concepts/events, not from message wording.
 8. Call the shared gate (absolute paths — cron sessions have no repo cwd):
 
-   `$PAP_ROOT/.venv/bin/pap gate --agent serendipity --dedupe-key '<key>' --priority <0..100> --message '<candidate message>' --db $PAP_ROOT/var/state/gate-state.json`
+   `$PAP_ROOT/.venv/bin/pap gate --agent serendipity --run-id '<run_id from ContextPack>' --candidate-id '<selected candidate_id>' --dedupe-key '<key>' --priority <0..100> --message '<candidate message>' --db $PAP_ROOT/var/state/gate-state.json`
 9. If gate denies, final response must be exactly `NO_REPLY`. Same for a zero-candidate run with no gate call: the ENTIRE final response must be the single marker `NO_REPLY` — no summary, no rejection notes, no「保持静默」prose. OpenClaw suppresses delivery only when the whole response is exactly the marker; any surrounding text makes it a normal delivery. Record rejected candidates and categories in the local audit file `$PAP_ROOT/var/state/serendipity-audit.jsonl` (one JSON line per run) instead.
 10. If gate allows, output only a concise user-facing observation in this shape
     (labels may be omitted when the prose remains clear):

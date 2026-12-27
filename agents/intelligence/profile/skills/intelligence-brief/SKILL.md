@@ -77,7 +77,7 @@ Scheduled procedure:
 7. Create a stable dedupe key for the underlying development.
 8. Call (absolute paths — cron sessions have no repo cwd):
 
-   `$PAP_ROOT/.venv/bin/pap gate --agent intelligence --dedupe-key '<key>' --priority <0..100> --message '<brief>' --db $PAP_ROOT/var/state/gate-state.json`
+   `$PAP_ROOT/.venv/bin/pap gate --agent intelligence --run-id '<run_id from ContextPack>' --candidate-id '<selected candidate_id>' --dedupe-key '<key>' --priority <0..100> --message '<brief>' --db $PAP_ROOT/var/state/gate-state.json`
 
 9. If the gate denies delivery or no worthy item exists, the final visible
    reply must be exactly the single token `NO_REPLY`, nothing else.

@@ -11,6 +11,8 @@ from unittest.mock import Mock
 import pytest
 
 from pap.cognition import Index, default_index
+from pap import cli, gate, scheduler
+from pap.delivery import DeliveryResult
 
 
 @pytest.fixture(params=["intelligence", "serendipity"])
@@ -24,6 +26,7 @@ def vault(tmp_path, monkeypatch):
     path.mkdir()
     # Fixture builds must never load or download an embedding model.
     monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    monkeypatch.setenv("PAP_ROOT", str(tmp_path))
     return path
 
 
@@ -112,16 +115,19 @@ def test_prebuilt_index_prepare_and_feedback_preserve_wire_contract(adapter, vau
     reply = '{"decisions": [], "text": "保留模型回复"}'
     assert run_adapter("complete", model_reply=reply) == {
         "status": "success",
-        "response": reply,
+        "response": "NO_REPLY",
         "metadata": {
             "context_pack": True,
+            "silence_enforced": "no-candidates",
             "retrieval_feedback": {"seen": 0, "accepted": 0, "rejected": 0},
         },
     }
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError("index vanished"), sqlite3.OperationalError("database is locked")])
-def test_feedback_failure_keeps_model_reply(error, adapter, monkeypatch, run_adapter):
+def test_feedback_failure_keeps_model_reply(error, adapter, monkeypatch, run_adapter, tmp_path):
+    gate.decide(adapter.__name__.split(".")[1], "topic", 99, db_path=tmp_path / gate.DEFAULT_DB,
+                run_id="runtime-test")
     complete = Mock(side_effect=error)
     monkeypatch.setattr(Index, "complete_retrieval", complete)
     reply = '{"decisions": [{"candidate_id": "candidate-test", "status": "accepted"}]}'
@@ -145,3 +151,56 @@ def test_prepare_busy_index_is_not_ready(vault, monkeypatch, run_adapter):
         "status": "not_ready",
         "reason": "cognition index is busy with a concurrent build; this slot was skipped",
     }
+
+
+@pytest.mark.parametrize("decision", ["missing", "wrong-run", "wrong-agent", "denied", "allowed", "bad-state"])
+def test_forced_prose_needs_a_matching_gate_allowance(adapter, tmp_path, run_adapter, decision):
+    agent = adapter.__name__.split(".")[1]
+    db = tmp_path / gate.DEFAULT_DB
+    if decision == "bad-state":
+        db.parent.mkdir(parents=True)
+        db.write_text("{")
+    elif decision != "missing":
+        gate.decide("other" if decision == "wrong-agent" else agent, "topic", 1 if decision == "denied" else 99,
+                    db_path=db, run_id="other" if decision == "wrong-run" else "runtime-test")
+    for _ in range(2):
+        result = run_adapter("complete", model_reply="forced summary")
+        assert result["response"] == ("forced summary" if decision == "allowed" else "NO_REPLY")
+
+
+def test_gate_receipt_is_idempotent_and_delivery_feedback_waits_for_ack(
+        adapter, tmp_path, vault, run_adapter, capsys):
+    agent = adapter.__name__.split(".")[1]
+    for name, text in [("1Project/plan.md", "greenhouse flowers and pollination methods " * 5),
+                       ("2Area/41 新闻及事件/world.md", "---\nthread_id: t\n---\n" + "railway hill station " * 7)]:
+        file = vault / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+    idx = Index(default_index(vault))
+    idx.build(vault)
+    idx.close()
+    pack = json.loads(run_adapter()["input_text"].split("\n\n", 1)[1])
+    row, = pack.get("matches", pack.get("candidates"))
+    db = tmp_path / gate.DEFAULT_DB
+    args = ["gate", "--agent", agent, "--run-id", "runtime-test", "--candidate-id", row["candidate_id"],
+            "--dedupe-key", "topic", "--priority", "97", "--message", "allowed", "--db", str(db)]
+    for _ in range(2):
+        assert cli.main(args) == 0
+        capsys.readouterr()
+    assert len(gate.history(agent, tmp_path / gate.DEFAULT_LOG)) == 2  # one decision and one preview
+    payload = json.dumps({"decisions": [{"candidate_id": row["candidate_id"], "status": "delivered"}]})
+    result = run_adapter("complete", model_reply=payload)
+    assert result["response"] == payload
+    def receipt(status):
+        return DeliveryResult(status, run_id="runtime-test", job_key=f"{agent}/pulse", branch="general")
+    idx = Index(default_index(vault))
+    try:
+        for status in ("failed", "deferred", "unknown"):
+            scheduler._confirm_feedback(tmp_path, receipt(status))
+        assert not idx.db.execute("SELECT 1 FROM delivered_connections").fetchone()
+        for status in ("sent", "deferred-sent"):
+            scheduler._confirm_feedback(tmp_path, receipt(status))
+        assert idx.db.execute("SELECT count(*) FROM delivered_connections").fetchone()[0] == 1
+        assert {tuple(r) for r in idx.db.execute("SELECT accepted_count,delivered_count FROM evidence_family_state")} == {(1, 1)}
+    finally:
+        idx.close()

@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .state import append_jsonl, file_lock, iter_jsonl, load_state, save_state
+from .state import append_jsonl, file_lock, iter_jsonl, load_state, save_json
 
 DEFAULT_DB = Path("var/state/gate-state.json")
 DEFAULT_LOG = Path("var/state/gate-log.jsonl")
@@ -79,6 +80,9 @@ def decide(
     *,
     now: datetime | None = None,
     db_path: Path = DEFAULT_DB,
+    run_id: str | None = None,
+    candidate_id: str | None = None,
+    message: str = "",
 ) -> GateDecision:
     """Return the gate decision for one candidate delivery and record it."""
     if not agent or not agent.strip():
@@ -93,6 +97,18 @@ def decide(
         state = load_state(db_path)
         agents = state.setdefault("agents", {})
         entry = agents.setdefault(agent, {"delivered": {}, "attempts": []})
+        if run_id:
+            decisions = entry.setdefault("run_decisions", {})
+            previous = decisions.get(run_id)
+            if previous is not None:
+                if (previous["dedupe_key"], previous["priority"], previous.get("candidate_id")) == (
+                        dedupe_key, priority, candidate_id):
+                    return GateDecision(previous)
+                if previous["allowed"]:
+                    previous.update(allowed=False, reason="conflicting candidates for a single run")
+                    save_json(db_path, state, durable=True)
+                    append_jsonl(db_path.parent / "gate-log.jsonl", dict(previous, type="decision-conflict"))
+                return GateDecision(previous)
         attempts = [a for a in entry.get("attempts", []) if isinstance(a, dict)]
         delivered: dict[str, str] = entry.get("delivered", {})
 
@@ -141,6 +157,12 @@ def decide(
             "reason": reasons[0] if reasons else "passed",
         }
 
+        if run_id:
+            record.update(run_id=run_id, candidate_id=candidate_id)
+            decisions[run_id] = record
+            if len(decisions) > 512:
+                oldest = min((key for key in decisions if key != run_id), key=lambda key: decisions[key]["ts"])
+                del decisions[oldest]
         attempts.append({"ts": record["ts"], "allowed": allowed, "priority": priority,
                          "key": dedupe_key, "reason": record["reason"]})
         entry["attempts"] = attempts[-100:]  # bounded history
@@ -150,10 +172,28 @@ def decide(
         agents[agent] = entry
         state["agents"] = agents
 
-        save_state(db_path, state)
+        save_json(db_path, state, durable=True)
         log_path = db_path.parent / "gate-log.jsonl"
         append_jsonl(log_path, record)
+        if message:
+            append_jsonl(log_path, {"ts": record["ts"], "agent": agent, "run_id": run_id,
+                                    "type": "message-preview", "message": message[:500]})
     return GateDecision(record)
+
+
+def decision_for_run(agent: str, run_id: str | None, db_path: Path) -> GateDecision | None:
+    """Read the atomically published verdict without scanning a tail of model-written audit text."""
+    if not run_id:
+        return None
+    try:
+        entry = load_state(db_path)["agents"].get(agent, {})
+        row = entry.get("run_decisions", {}).get(run_id)
+        if (isinstance(row, dict) and row.get("run_id") == run_id and row.get("agent") == agent
+                and type(row.get("allowed")) is bool):
+            return GateDecision(row)
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return None
 
 
 def history(agent: str | None = None, log_path: Path = DEFAULT_LOG) -> list[dict]:
@@ -171,17 +211,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--priority", required=True, type=int, help="0..100 interruption priority")
     parser.add_argument("--message", default="", help="candidate message (audited, not validated)")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="gate state file")
-    args = parser.parse_args(argv)
+    parser.add_argument("--run-id")
+    parser.add_argument("--candidate-id")
+    return run_cli(parser.parse_args(argv))
 
-    decision = decide(args.agent, args.dedupe_key, args.priority, db_path=args.db)
-    if args.message:
-        log_path = args.db.parent / "gate-log.jsonl"
-        append_jsonl(log_path, {
-            "ts": _now().isoformat(timespec="seconds"),
-            "agent": args.agent,
-            "type": "message-preview",
-            "message": args.message[:500],
-        })
+
+def run_cli(args: argparse.Namespace) -> int:
+    run_id = args.run_id
+    if not run_id and args.agent in ("serendipity", "intelligence"):
+        run_id = os.environ.get("PAP_RUN_ID")
+    decision = decide(args.agent, args.dedupe_key, args.priority, db_path=args.db, run_id=run_id,
+                      candidate_id=args.candidate_id, message=args.message)
     _print_decision(decision)
     return 0 if decision.allowed else 1
 

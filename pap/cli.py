@@ -321,22 +321,6 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_gate(args: argparse.Namespace) -> int:
-    decision = gate_mod.decide(args.agent, args.dedupe_key, args.priority, db_path=args.db)
-    if args.message:
-        gate_mod.append_jsonl(
-            args.db.parent / "gate-log.jsonl",
-            {
-                "ts": gate_mod._now().isoformat(timespec="seconds"),
-                "agent": args.agent,
-                "type": "message-preview",
-                "message": args.message[:500],
-            },
-        )
-    print(json.dumps({"allowed": decision.allowed, "reason": decision.reason}))
-    return 0 if decision.allowed else 1
-
-
 def _cmd_dismiss(args: argparse.Namespace) -> int:
     try:
         dismiss_mod.dismiss(
@@ -484,7 +468,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="candidate message (audited to gate-log, not validated)")
     p_gate.add_argument("--db", type=Path, default=gate_mod.DEFAULT_DB,
                         help="gate state file (log is written next to it)")
-    p_gate.set_defaults(func=_cmd_gate)
+    p_gate.add_argument("--run-id", help="run identifier from the context pack")
+    p_gate.add_argument("--candidate-id", help="selected candidate in the context pack")
+    p_gate.set_defaults(func=gate_mod.run_cli)
 
     p_dismiss = sub.add_parser("dismiss", help="record a topic the user does not want surfaced")
     p_dismiss.add_argument("--agent", required=True, help="agent name")

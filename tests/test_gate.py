@@ -177,3 +177,18 @@ def test_jsonl_lines_are_valid_json(tmp_path):
     decide("a", "k2", 10, now=local_dt(day_hour(), 1), db_path=db)
     for line in (db.parent / "gate-log.jsonl").read_text().splitlines():
         assert json.loads(line)
+
+
+def test_run_bound_gate_replays_once_and_conflicts_stay_silent(tmp_path, monkeypatch, capsys):
+    from pap import gate
+
+    db = tmp_path / "gate-state.json"
+    monkeypatch.setenv("PAP_RUN_ID", "pulse")
+    args = ["--agent", "intelligence", "--priority", "99", "--db", str(db), "--dedupe-key", "one"]
+    assert gate.main(args) == gate.main(args) == 0
+    assert len(gate.history("intelligence", tmp_path / "gate-log.jsonl")) == 1
+    assert gate.decision_for_run("intelligence", "pulse", db).allowed
+    assert gate.main([*args[:-1], "another"]) == 1
+    assert not gate.decision_for_run("intelligence", "pulse", db).allowed
+    assert gate.main(args) == 1
+    assert len(json.loads(db.read_text())["agents"]["intelligence"]["attempts"]) == 1

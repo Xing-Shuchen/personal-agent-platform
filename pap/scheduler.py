@@ -629,7 +629,20 @@ def resolve_delivery(root: Path, mid: str, outcome: str, *, run_log: Path,
     status = "retrying" if item["status"] == "pending" else item["status"]
     result = DeliveryResult.from_entry(item, f"deferred-{status}")
     result = _audit_delivery(run_log, result, configured=True)
-    return _record_delivery(state_path or root / DEFAULT_SCHEDULER_STATE, result)
+    return _record_delivery(state_path or root / DEFAULT_SCHEDULER_STATE, _confirm_feedback(root, result))
+
+
+def _confirm_feedback(root: Path, result: DeliveryResult) -> DeliveryResult:
+    agent = result.job_key.partition("/")[0]
+    if (result.status in {"sent", "deferred-sent"} and result.branch == "general"
+            and agent in {"intelligence", "serendipity"}):
+        try:
+            from .cognition_gate import confirm
+            confirm(root, agent, result.run_id)
+        except Exception as exc:
+            # A learning failure must never retry a successful transport.
+            _observe("pap.delivery.feedback", phase="failed", error={"type": type(exc).__name__})
+    return result
 
 
 def _record_delivery(path: Path, result: DeliveryResult) -> DeliveryResult:
@@ -726,6 +739,8 @@ def _dispatch_due_job(
         result, outcomes = _route_output(
             due, result, path=delivery_queue_path, target=target, now=now or _now(), sender=sender,
         )
+    for outcome in outcomes:
+        _confirm_feedback(root, outcome)
     branches = {outcome.branch: outcome.status for outcome in outcomes}
     delivery = delivery_summary(branches)
     audit_error = _append_audit(run_log, {
@@ -875,7 +890,7 @@ def tick(
     except Exception as exc:
         # Already-reserved jobs must still get their turn.
         drained = [_queue_error(exc)]
-    results = TickBatch(deferred=[_record_delivery(state_path, item) for item in drained])
+    results = TickBatch(deferred=[_record_delivery(state_path, _confirm_feedback(root, item)) for item in drained])
     for due in jobs:
         try:
             results.append(_dispatch_due_job(
