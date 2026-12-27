@@ -158,19 +158,65 @@ def test_catalog_reuses_existing_legacy_isbn_edition(tmp_path: Path) -> None:
         assert _current(lib, "owner", "ReadingSession")[0]["book_instance_id"] == "copy_9780000000002"
 
 
-def test_old_vault_page_images_are_removed_without_rewriting_review_text(tmp_path: Path) -> None:
-    folder = tmp_path / "2Area" / "40 学习与阅读" / "阅读笔记"
-    attachment = folder / "Attachments" / "Librarian" / "batch_abc" / "capture_xyz.jpg"
-    attachment.parent.mkdir(parents=True)
-    attachment.write_bytes(b"old derived image")
-    note = folder / "一本书.md"
-    note.write_text("我的批注\n![[Attachments/Librarian/batch_abc/capture_xyz.jpg]]\n"
-                    "<!-- librarian-batch: batch_abc -->\n", encoding="utf-8")
-    assert _remove_vault_images(tmp_path, {"id": "batch_abc"})
-    assert "我的批注" in note.read_text(encoding="utf-8")
-    assert "原图证据：`capture_xyz`" in note.read_text(encoding="utf-8")
+@pytest.fixture
+def legacy_export(tmp_path):
+    vault = tmp_path / "vault"
+    folder = vault / "2Area" / "40 学习与阅读" / "阅读笔记"
+    source, export = BytesIO(), BytesIO()
+    image = Image.new("RGB", (12, 12), "white")
+    image.save(source, "PNG")
+    image.save(export, "JPEG", quality=82, optimize=True)
+    with Library(tmp_path / "state") as lib:
+        receipt = lib.ingest("owner", transport="feishu", account_id="reader",
+                             conversation_id="demo", source_event_id="legacy-review",
+                             attachments=[{"source_item_id": "image", "mime_type": "image/png",
+                                           "data": source.getvalue()}], idempotency_key="legacy-command")
+        batch = lib.get("owner", "CaptureBatch", receipt["batch_id"])
+        attachment = folder / "Attachments" / "Librarian" / batch["id"] / (batch["capture_ids"][0] + ".jpg")
+        attachment.parent.mkdir(parents=True)
+        attachment.write_bytes(export.getvalue())
+        note = folder / "一本书.md"
+        note.write_bytes((f"我的批注\r\n![[{attachment.relative_to(folder)}]]\r\n"
+                          f"<!-- librarian-batch: {batch['id']} -->\r\n").encode())
+        yield vault, lib, batch, attachment, note
+
+
+def test_old_vault_page_images_are_removed_without_rewriting_review_text(legacy_export):
+    vault, lib, batch, attachment, note = legacy_export
+    original, before = attachment.read_bytes(), note.read_bytes()
+    extra = attachment.with_name("reader-notes.md")
+    extra.write_text("manual text")
+    unused = attachment.with_name("capture_other.jpg")
+    unused.write_bytes(original)
+    assert _remove_vault_images(vault, batch, lib, "owner", dry_run=True)
+    assert attachment.read_bytes() == original and note.read_bytes() == before
+    assert _remove_vault_images(vault, batch, lib, "owner")
+    assert note.read_bytes().startswith("我的批注\r\n".encode())
+    assert f"原图证据：`{attachment.stem}`" in note.read_text()
     assert not attachment.exists()
-    assert not _remove_vault_images(tmp_path, {"id": "batch_abc"})
+    assert (lib.root / "retired-vault-images" / batch["id"] / attachment.name).read_bytes() == original
+    assert extra.read_text() == "manual text" and unused.read_bytes() == original
+    assert not _remove_vault_images(vault, batch, lib, "owner")
+
+
+@pytest.mark.parametrize("problem", ["edited", "missing_original", "unlisted", "no_library", "shared"])
+def test_vault_image_migration_preserves_unverified_or_shared_files(legacy_export, problem):
+    vault, lib, batch, attachment, note = legacy_export
+    if problem == "edited":
+        attachment.write_bytes(b"manual edits")
+    if problem == "missing_original":
+        capture = lib.get("owner", "PageCapture", attachment.stem)
+        (lib.root / capture["asset"]["object_key"]).unlink()
+    if problem == "unlisted":
+        batch["capture_ids"].clear()
+    if problem == "shared":
+        (vault / "other.md").write_text(f"![[{attachment.name}]]")
+    data, markdown = attachment.read_bytes(), note.read_bytes()
+    if problem == "no_library":
+        assert not _remove_vault_images(vault, batch)
+    else:
+        assert not _remove_vault_images(vault, batch, lib, "owner")
+    assert attachment.read_bytes() == data and note.read_bytes() == markdown
 
 
 def test_correction_notice_dedupes_each_distinct_trace_state(tmp_path: Path,

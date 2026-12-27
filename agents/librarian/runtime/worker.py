@@ -9,15 +9,16 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+from io import BytesIO
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from PIL import Image, ImageOps
 from bookscan.runner_protocol import file_sha256
 
 from .bookscan_adapter import bookscan_extractor, epub_queries, processor_fingerprint
@@ -825,26 +826,88 @@ def _refresh_generated_notes(lib: Library, owner: str, vault: Path | None) -> li
     return issues
 
 
-def _remove_vault_images(vault: Path, batch: dict) -> bool:
-    """Migrate our earlier review export without touching user-written text."""
+def _legacy_jpeg(original: bytes) -> bytes:
+    """Reproduce the old exporter. Different encoders/edited files are left alone."""
+    with Image.open(BytesIO(original)) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        image.thumbnail((1800, 1800))
+        output = BytesIO()
+        image.save(output, "JPEG", quality=82, optimize=True)
+        return output.getvalue()
+
+
+def _remove_vault_images(vault: Path, batch: dict, lib: Library | None = None,
+                         owner: str | None = None, *, dry_run: bool = False) -> bool:
+    """Retire only reproducible images still linked by our own legacy export."""
+    if lib is None or not owner or not batch.get("capture_ids"):
+        return False
     folder = vault / "2Area" / "40 学习与阅读" / "阅读笔记"
-    changed = False
-    pattern = re.compile(r"!\[\[Attachments/Librarian/" + re.escape(batch["id"])
-                         + r"/(capture_[A-Za-z0-9_-]+)\.jpg\]\]")
+    images = folder / "Attachments" / "Librarian" / batch["id"]
+    if not images.is_dir() or images.resolve() != images.absolute():
+        return False
+
+    pattern = re.compile(r"^!\[\[Attachments/Librarian/" + re.escape(batch["id"])
+                         + r"/(capture_[A-Za-z0-9_-]+)\.jpg\]\](?=\r?$)", re.M)
+    notes = {}
+    ids = set()
     for note in folder.glob("*.md"):
-        original = note.read_text(encoding="utf-8")
-        if not _has_batch_marker(original, batch["id"]):
+        if note.is_symlink() or not note.is_file():
             continue
-        updated = pattern.sub(lambda match:
-                              f"原图证据：`{match.group(1)}`（保存在 Librarian 数据库）", original)
+        original = note.read_bytes().decode("utf-8")
+        if _has_batch_marker(original, batch["id"]) and pattern.search(original):
+            notes[note] = original
+            ids.update(pattern.findall(original))
+    ids.intersection_update(batch["capture_ids"])
+    if not ids:
+        return False
+
+    # A link elsewhere (including an unmarked link in the same note) still
+    # needs the attachment. Never modify that file or break the other link.
+    for note in vault.rglob("*.md"):
+        if not note.is_file() or note.is_symlink():
+            continue
+        text = pattern.sub("", notes[note]) if note in notes else note.read_bytes().decode("utf-8", "replace")
+        ids.difference_update(re.findall(r"(capture_[A-Za-z0-9_-]+)\.jpg", text))
+        if not ids:
+            return False
+
+    verified = {}
+    for capture_id in ids:
+        path = images / f"{capture_id}.jpg"
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            capture = lib.get(owner, "PageCapture", capture_id)
+            if capture["batch_id"] != batch["id"]:
+                continue
+            data = _legacy_jpeg(lib.read_original(owner, capture_id))
+            if path.read_bytes() != data:
+                continue
+        except (LibrarianError, OSError, ValueError, Image.DecompressionBombError):
+            continue
+        retired = lib.root / "retired-vault-images" / batch["id"] / path.name
+        if retired.is_symlink() or (retired.exists() and retired.read_bytes() != data):
+            continue
+        if not dry_run and not retired.exists():
+            _atomic_write(retired, data)
+        verified[capture_id] = data
+    if dry_run or not verified:
+        return bool(verified)
+
+    for note, original in notes.items():
+        updated = pattern.sub(
+            lambda m: f"原图证据：`{m[1]}`（保存在 Librarian 数据库）" if m[1] in verified else m[0], original)
         if updated != original:
-            _atomic_write(note, updated.encode("utf-8"))
-            changed = True
-    image_dir = folder / "Attachments" / "Librarian" / batch["id"]
-    if image_dir.is_dir():
-        shutil.rmtree(image_dir)
-        changed = True
-    return changed
+            if note.is_symlink() or note.read_bytes() != original.encode():
+                raise LibrarianError("REVIEW_EDIT_CONFLICT", "review note changed during image migration")
+            _atomic_write(note, updated.encode())
+    for capture_id, data in verified.items():
+        path = images / f"{capture_id}.jpg"
+        if path.is_file() and not path.is_symlink() and path.read_bytes() == data:
+            path.unlink()
+    if not any(images.iterdir()):
+        images.rmdir()
+    return True
 
 
 def _openclaw_bin() -> str:
@@ -1029,7 +1092,7 @@ def _resolve_batch_page_sequence(lib: Library, owner: str, batch: dict) -> None:
 def _process_batch(lib: Library, root: Path, vault: Path | None, owner: str,
                    batch: dict, vision_model: str, processor_version: str) -> dict:
     if vault:
-        _remove_vault_images(vault, batch)
+        _remove_vault_images(vault, batch, lib, owner)
         _hide_vault_markers(vault, batch)
     notified = (root / "notifications" / f"{batch['id']}.json").exists()
     match = _book_for_assigned_context(lib, root, owner, batch["capture_ids"])
