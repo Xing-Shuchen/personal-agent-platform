@@ -372,7 +372,11 @@ def scan_inbox(
     ocr: Any | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Deterministic inbox pass; duplicates are archived with zero new rows."""
+    """Retry failed documents in place and archive duplicates of successful ones."""
+    try:
+        from . import db
+    except ImportError:  # standalone script
+        import db
     state_dir = Path(state_dir)
     inbox = state_dir / "inbox"
     inbox.mkdir(parents=True, exist_ok=True)
@@ -387,43 +391,60 @@ def scan_inbox(
         digest = sha256_file(pdf_path)
         doc_id = doc_id_for(digest)
         row = conn.execute(
-            "SELECT doc_id, archive_path FROM source_documents WHERE doc_id = ?", (doc_id,)
+            "SELECT ingest_status FROM source_documents WHERE doc_id = ?", (doc_id,)
         ).fetchone()
-        if row is not None:
+        if row is not None and row["ingest_status"] != "failed":
             # 重复投递：零 Token、零新增行，直接归档。
             move_to_archive(state_dir, pdf_path, when=now)
             summary["skipped_duplicates"] += 1
             summary["documents"].append({"doc_id": doc_id, "status": "duplicate"})
             continue
-        extraction = extractor(pdf_path)
+        try:
+            extraction = extractor(pdf_path)
+        except Exception as exc:
+            extraction = Extraction(doc_id, pdf_path.stem, error=f"{type(exc).__name__}: {exc}")
         extraction.doc_id = doc_id
-        if extraction.error and not any(page.text.strip() for page in extraction.pages):
-            move_to_archive(state_dir, pdf_path, when=now)
-            _register(
-                conn, doc_id=doc_id, source_channel="pdf_inbox",
-                title=extraction.title,
-                published_at=(now or datetime.now()).astimezone().isoformat(timespec="seconds"),
-                extracted_path="", ocr_used=False,
-            )
-            try:
-                from .db import update_document
-            except ImportError:  # pragma: no cover
-                from db import update_document  # type: ignore[no-redef]
-            update_document(conn, doc_id, ingest_status="failed")
+        usable = any(page.text.strip() or any(table.strip() for table in page.tables_md)
+                     for page in extraction.pages)
+        error = None if usable else (extraction.error or "no extractable PDF content")
+        stamp = (now or datetime.now()).astimezone().isoformat(timespec="seconds")
+        archive_path = None
+        extracted_path = ""
+        try:
+            with db.transaction(conn):
+                # Another scanner may have completed the same digest while
+                # this process was extracting a copy with a different name.
+                current = db.get_document(conn, doc_id)
+                archive_path = move_to_archive(state_dir, pdf_path, when=now)
+                if current and current["ingest_status"] != "failed":
+                    summary["skipped_duplicates"] += 1
+                    summary["documents"].append({"doc_id": doc_id, "status": "duplicate"})
+                    continue
+                if usable:
+                    markdown = build_markdown(extraction, source_channel="pdf_inbox")
+                    extracted_path = write_pending(state_dir, doc_id, markdown)
+                if not current:
+                    _register(conn, doc_id=doc_id, source_channel="pdf_inbox", title=extraction.title,
+                              published_at=stamp, extracted_path=extracted_path, archive_path=archive_path,
+                              ocr_used=extraction.ocr_used, now=stamp)
+                db.update_document(conn, doc_id, ingest_status="failed" if error else "pending",
+                                   title=extraction.title or doc_id, ocr_used=int(extraction.ocr_used),
+                                   archive_path=archive_path, extracted_path=extracted_path)
+                conn.execute(
+                    """INSERT INTO pdf_extraction_attempts(doc_id,attempt,archive_path,error,attempted_at)
+                       SELECT ?,COALESCE(MAX(attempt),0)+1,?,?,? FROM pdf_extraction_attempts WHERE doc_id=?""",
+                    (doc_id, archive_path, error, stamp, doc_id))
+        except Exception:
+            if archive_path and not pdf_path.exists():
+                shutil.move(str(state_dir / archive_path), str(pdf_path))
+            if extracted_path:
+                (state_dir / extracted_path).unlink(missing_ok=True)
+            raise
+        if error:
             summary["failed"] += 1
-            summary["documents"].append({"doc_id": doc_id, "status": "failed",
-                                         "error": extraction.error})
+            summary["documents"].append({"doc_id": doc_id, "status": "failed", "error": error,
+                                         "archive_path": archive_path})
             continue
-        markdown = build_markdown(extraction, source_channel="pdf_inbox")
-        extracted_path = write_pending(state_dir, doc_id, markdown)
-        archive_path = move_to_archive(state_dir, pdf_path, when=now)
-        _register(
-            conn, doc_id=doc_id, source_channel="pdf_inbox",
-            title=extraction.title,
-            published_at=(now or datetime.now()).astimezone().isoformat(timespec="seconds"),
-            extracted_path=extracted_path, archive_path=archive_path,
-            ocr_used=extraction.ocr_used,
-        )
         summary["new_pending"] += 1
         if extraction.ocr_used:
             summary["ocr_used"] += 1

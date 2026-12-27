@@ -518,7 +518,7 @@ def _scan_market(args: argparse.Namespace, state_dir: Path, conn: sqlite3.Connec
 
     sync = db.sync_watchlist(conn, state_dir)
     benchmarks = sync["benchmarks"]
-    instruments = db.list_instruments(conn, market=market)
+    instruments = db.list_instruments(conn, market=market, active_only=True)
     benchmark_id = benchmarks.get(market)
     bench_bars: list[Any] = []
     errors: list[dict[str, Any]] = []

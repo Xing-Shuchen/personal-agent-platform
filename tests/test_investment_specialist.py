@@ -157,7 +157,7 @@ def test_migration_is_idempotent(tmp_path):
     # connect() already migrated; re-running applies nothing new.
     assert db_mod.migrate(conn) == []
     versions = [row[0] for row in conn.execute("SELECT version FROM schema_migrations")]
-    assert versions == ["0001_initial_ledger"]
+    assert versions == ["0001_initial_ledger", "0002_imports_and_watchlist"]
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert {"instruments", "source_documents", "report_claims", "market_snapshots",
@@ -1629,3 +1629,78 @@ def test_inbox_flag_is_false_when_only_the_ordinary_gate_allows(report_ledger, m
     data = publish("next", [_report_claim(cid, 2)], published="2025-10-02T12:00:00Z")["json"]
     assert data["gate"]["allowed"] and not data["inbox_gate"]["allowed"]
     assert data["inbox_p0"] is False
+
+
+@pytest.mark.parametrize("failure", ["error", "exception", "empty"])
+def test_failed_pdf_is_archived_then_recovers_in_place_on_redelivery(conn, tmp_path, failure):
+    state = db_mod.ensure_state_dirs(tmp_path / "ledger")
+    path = state / "inbox/report.pdf"
+    data = b"one document"
+    def fail(_):
+        if failure == "exception":
+            raise OSError("interrupted")
+        return pdf_mod.Extraction("", "report", error=None if failure == "empty" else "offline")
+    for i in range(2):
+        path.write_bytes(data)
+        first = pdf_mod.scan_inbox(conn, state, extract=fail)
+        assert first["failed"] == 1 and first["skipped_duplicates"] == 0
+        doc_id = first["documents"][0]["doc_id"]
+        row = db_mod.get_document(conn, doc_id)
+        assert (state / row["archive_path"]).read_bytes() == data
+        assert row["ingest_status"] == "failed" and row["last_error"] and row["retry_count"] == i
+    path.write_bytes(data)
+    result = pdf_mod.scan_inbox(conn, state, extract=lambda _: pdf_mod.Extraction(
+        "", "recovered", [pdf_mod.PageExtraction(1, "full text")]))
+    assert result["new_pending"] == 1 and result["pending_total"] == 1
+    saved = db_mod.get_document(conn, doc_id)
+    assert saved["retry_count"] == 2 and not saved["last_error"]
+    assert "full text" in (state / saved["extracted_path"]).read_text()
+    assert len(db_mod.list_documents(conn)) == 1
+    path.write_bytes(data)
+    assert pdf_mod.scan_inbox(conn, state, extract=lambda _: pytest.fail("duplicate"))["skipped_duplicates"] == 1
+
+
+def test_explicit_watchlist_controls_position_and_scan_without_deleting_history(conn, tmp_path):
+    state = db_mod.ensure_state_dirs(tmp_path / "ledger")
+    cfg = state / "watchlist.yaml"
+    cid, other = "CN:600000", "CN:600001"
+    position = {"canonical_id": cid, "name": "manual", "watch_tier": "holding", "position": {"shares": 100}}
+    def sync(*items):
+        cfg.write_text(yaml.safe_dump({"instruments": list(items)}))
+        db_mod.sync_watchlist(conn, state)
+    def scanned():
+        return {r["canonical_id"] for r in db_mod.list_instruments(conn, market="CN", active_only=True)}
+    sync(position, {"canonical_id": other})
+    db_mod.upsert_instrument(conn, cid, watch_tier="candidate", name="auto")
+    assert db_mod.get_instrument(conn, cid)["watch_tier"] == "holding"
+    assert db_mod.get_instrument(conn, cid)["name"] == "manual"
+    sync(dict(position, watch_tier="watch", position={"shares": 0}))
+    saved = db_mod.get_instrument(conn, cid)
+    assert saved["watch_tier"] == "watch" and saved["shares"] == 0
+    assert cid in scanned() and other not in scanned() and db_mod.get_instrument(conn, other)
+    db_mod.upsert_instrument(conn, other, watch_tier="candidate")
+    assert other not in scanned()
+    sync(dict(position, enabled=False))
+    assert cid not in scanned()
+    sync(position)
+    with pytest.raises(db_mod.LedgerError):
+        sync(dict(position, watch_tier="watch"), {"canonical_id": "invalid"})
+    assert db_mod.get_instrument(conn, cid)["watch_tier"] == "holding" and cid in scanned()
+    sync()
+    assert not scanned()
+    assert db_mod.get_instrument(conn, cid) is not None
+
+
+def test_pdf_attempt_write_failure_restores_the_inbox(conn, tmp_path):
+    import sqlite3
+
+    state = db_mod.ensure_state_dirs(tmp_path / "state")
+    incoming = state / "inbox/original.pdf"
+    incoming.write_bytes(b"synthetic sample")
+    conn.execute("""CREATE TRIGGER interrupt BEFORE INSERT ON pdf_extraction_attempts
+                    BEGIN SELECT RAISE(ABORT,'interrupt'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        pdf_mod.scan_inbox(conn, state, extract=lambda _: pdf_mod.Extraction(
+            "", "sample", [pdf_mod.PageExtraction(1, "text")]))
+    assert incoming.read_bytes() == b"synthetic sample" and not conn.in_transaction
+    assert not db_mod.list_documents(conn) and not list((state / "pending").iterdir())

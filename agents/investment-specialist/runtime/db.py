@@ -30,8 +30,7 @@ AGENT_NAME = "investment-specialist"
 MARKETS = ("CN", "US", "HK")
 CURRENCY_BY_MARKET = {"CN": "CNY", "US": "USD", "HK": "HKD"}
 WATCH_TIERS = ("holding", "core", "watch", "candidate")
-# Tier precedence: a watchlist sync must never demote a user-maintained tier
-# back to an auto-registered candidate.
+# Automatic registration must never demote a user-maintained tier.
 _TIER_RANK = {"holding": 3, "core": 2, "watch": 1, "candidate": 0}
 
 
@@ -195,8 +194,9 @@ def upsert_instrument(
     avg_cost: float | None = None,
     shares: float | None = None,
     now: str | None = None,
+    authoritative: bool = False,
 ) -> dict[str, Any]:
-    """Insert or update one instrument; never demotes an existing tier."""
+    """Only explicit configuration can downgrade the tier or replace user data."""
     market, symbol = split_canonical_id(canonical_id)
     now = now or now_iso()
     existing = conn.execute(
@@ -220,8 +220,13 @@ def upsert_instrument(
         )
     else:
         tier = watch_tier or str(existing["watch_tier"])
-        if _TIER_RANK.get(tier, 0) < _TIER_RANK.get(str(existing["watch_tier"]), 0):
-            tier = str(existing["watch_tier"])
+        if not authoritative:
+            if _TIER_RANK.get(tier, 0) < _TIER_RANK.get(str(existing["watch_tier"]), 0):
+                tier = str(existing["watch_tier"])
+            name = name if existing["name"] == symbol else None
+            sector = sector if not existing["sector"] else None
+            benchmark_id = benchmark_id if not existing["benchmark_id"] else None
+            currency = avg_cost = shares = None
         conn.execute(
             """UPDATE instruments SET
                  name = COALESCE(?, name),
@@ -254,9 +259,13 @@ def list_instruments(
     *,
     market: str | None = None,
     tiers: Iterable[str] | None = None,
+    active_only: bool = False,
 ) -> list[dict[str, Any]]:
     sql = "SELECT * FROM instruments"
     clauses, params = [], []
+    if active_only:
+        clauses.append("""(NOT EXISTS (SELECT 1 FROM watchlist_selection) OR canonical_id IN
+                         (SELECT value FROM watchlist_selection, json_each(active_ids)))""")
     if market:
         clauses.append("market = ?")
         params.append(market.upper())
@@ -305,18 +314,21 @@ def load_watchlist(state_dir: Path) -> dict[str, Any]:
     benchmarks = doc.get("benchmarks") or {}
     if isinstance(benchmarks, dict):
         result["benchmarks"].update(benchmarks)
-    instruments = doc.get("instruments") or []
+    result["has_selection"] = "instruments" in doc
+    instruments = doc.get("instruments", [])
     if not isinstance(instruments, list):
         raise LedgerError(f"{path}: instruments must be a list")
     result["instruments"] = instruments
     return result
 
 
+@_ledger_write
 def sync_watchlist(conn: sqlite3.Connection, state_dir: Path, *, now: str | None = None) -> dict[str, Any]:
     """Mirror watchlist.yaml into the instruments table; returns rules+benchmarks."""
     watchlist = load_watchlist(Path(state_dir))
     benchmarks = watchlist["benchmarks"]
     synced = 0
+    active, active_markets, seen = set(), set(), set()
     for item in watchlist["instruments"]:
         if not isinstance(item, dict):
             raise LedgerError("watchlist instruments must be mappings")
@@ -324,7 +336,18 @@ def sync_watchlist(conn: sqlite3.Connection, state_dir: Path, *, now: str | None
         if not canonical_id:
             raise LedgerError("watchlist instrument missing canonical_id")
         market, _ = split_canonical_id(canonical_id)
+        if canonical_id in seen:
+            raise LedgerError(f"duplicate watchlist instrument: {canonical_id}")
+        seen.add(canonical_id)
+        if type(item.get("enabled", True)) is not bool:
+            raise LedgerError("watchlist enabled must be a boolean")
+        if not item.get("enabled", True):
+            continue
         position = item.get("position") or {}
+        if not isinstance(position, dict):
+            raise LedgerError("watchlist position must be a mapping")
+        active.add(canonical_id)
+        active_markets.add(market)
         upsert_instrument(
             conn,
             canonical_id,
@@ -335,18 +358,24 @@ def sync_watchlist(conn: sqlite3.Connection, state_dir: Path, *, now: str | None
             watch_tier=item.get("watch_tier") or "watch",
             avg_cost=position.get("avg_cost"),
             shares=position.get("shares"),
-            now=now,
+            now=now, authoritative=True,
         )
         synced += 1
-        # Benchmarks must exist as instruments so close-scan can fetch them.
+    # Benchmarks must exist as instruments so close-scan can fetch them.
     for market, benchmark_id in benchmarks.items():
         if market in MARKETS and benchmark_id and ":" in str(benchmark_id):
             bm_market, bm_symbol = split_canonical_id(str(benchmark_id))
+            if market in active_markets:
+                active.add(benchmark_id)
             upsert_instrument(
                 conn, str(benchmark_id), name=f"benchmark-{bm_symbol}",
                 benchmark_id=None, currency=CURRENCY_BY_MARKET[bm_market],
                 watch_tier="watch", now=now,
             )
+    if watchlist.get("has_selection"):
+        conn.execute("""INSERT INTO watchlist_selection VALUES(1,?)
+                        ON CONFLICT(singleton) DO UPDATE SET active_ids=excluded.active_ids""",
+                     (json.dumps(sorted(active)),))
     return {
         "synced": synced,
         "portfolio_rules": watchlist["portfolio_rules"],
@@ -403,7 +432,9 @@ def insert_source_document(conn: sqlite3.Connection, doc: dict[str, Any], *, now
 
 def get_document(conn: sqlite3.Connection, doc_id: str) -> dict[str, Any] | None:
     row = conn.execute(
-        "SELECT * FROM source_documents WHERE doc_id = ?", (doc_id,)
+        """SELECT d.*, COALESCE(a.attempt - 1, 0) AS retry_count, a.error AS last_error
+           FROM source_documents d LEFT JOIN pdf_extraction_attempts a USING(doc_id)
+           WHERE d.doc_id=? ORDER BY a.attempt DESC LIMIT 1""", (doc_id,)
     ).fetchone()
     return dict(row) if row is not None else None
 
