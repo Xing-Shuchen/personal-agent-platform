@@ -24,14 +24,23 @@ def load_json(path: Path, default: dict[str, Any] | None = None) -> dict[str, An
     return data
 
 
-def save_json(path: Path, data: dict[str, Any]) -> None:
-    """Atomically write an arbitrary JSON object."""
+def save_json(path: Path, data: dict[str, Any], *, durable: bool = False) -> None:
+    """Atomically write a JSON object, optionally syncing file and directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = _mkstemp(path)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(tmp, path)
+        if durable:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     except BaseException:
         try:
             os.unlink(tmp)

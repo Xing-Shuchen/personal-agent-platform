@@ -167,3 +167,24 @@ def test_expired_final_reservation_is_closed_and_old_attempt_does_not_revive_it(
     path = tmp_path / scheduler.DEFAULT_SCHEDULER_STATE
     assert not scheduler._settle_slot(path, final, {"last_status": "success"})
     assert state(tmp_path)["jobs"][KEY]["last_failure_kind"] == "claim-expired"
+
+
+def test_broken_queue_and_audit_do_not_strand_reserved_slots(tmp_path, monkeypatch):
+    platform(tmp_path, second=True)
+    path = tmp_path / scheduler.DEFAULT_DELIVERY_QUEUE
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{")
+    def broken(*args, **kwargs):
+        raise OSError("audit offline")
+    def invoke(**kwargs):
+        if kwargs["trigger"]["job_id"] == KEY:
+            raise RuntimeError("one broken job")
+        return done("healthy")
+    monkeypatch.setattr(scheduler, "invoke", invoke)
+    monkeypatch.setattr(scheduler, "append_jsonl", broken)
+    batch = scheduler.tick(tmp_path, now=NOW)
+    assert len(batch) == 2
+    jobs = state(tmp_path)["jobs"]
+    assert jobs[KEY]["last_status"] == "failed"
+    assert jobs["sample/next"]["last_status"] == "success"
+    assert next(path.parent.glob(path.name + ".corrupt-*")).read_bytes() == b"{"

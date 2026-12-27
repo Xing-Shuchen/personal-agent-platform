@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import logging
 import os
 import secrets
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
+from .delivery import DELIVERY_RETRY_DELAY, MAX_DELIVERY_ATTEMPTS, DeliveryQueue, DeliveryResult
 from .run import RunResult, invoke, is_retryable, normalize_terminal_response
 from .schedule import matches_schedule
 from .spec import AgentSpec, ProactiveJob, load_platform, parse_deliver_at
@@ -38,8 +40,6 @@ GATEWAY_UNAVAILABLE_MARKERS = (
     "socket hang up",
 )
 JITTER_MAX_MINUTES = 5
-MAX_DELIVERY_ATTEMPTS = 3
-DELIVERY_RETRY_DELAY = timedelta(minutes=5)
 LEAK_MARKERS = (
     "<invoke name=",
     "</｜｜DSML｜",
@@ -81,27 +81,6 @@ def _locked_state(path: Path) -> Iterator[dict[str, Any]]:
         state.setdefault("jobs", {})
         yield state
         save_json(path, state)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-
-
-@contextmanager
-def _locked_delivery_queue(path: Path) -> Iterator[list[dict[str, Any]]]:
-    """Locked read-modify-write access to deferred user-message entries."""
-    lock_path = path.with_suffix(path.suffix + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            raw = load_json(path, {"version": 1, "entries": []})
-            entries = raw.get("entries", [])
-            if not isinstance(entries, list):
-                raise ValueError("entries must be a list")
-        except (OSError, ValueError) as exc:
-            paplog.event("pap.delivery.queue", kind="operation", phase="failed", severity="ERROR",
-                         outcome={"status": "error"}, error={"type": type(exc).__name__, "message": str(exc)})
-            entries = []
-        yield entries
-        save_json(path, {"version": 1, "entries": entries})
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
@@ -287,7 +266,7 @@ def due_jobs(
                     # must not emit these: scheduler_health derives missed runs
                     # from due/skipped counts, and a dry-run never dispatches.
                     if reserve:
-                        paplog.event("pap.schedule.skipped", job={"id": f"{spec.name}/{job.name}", "definition_version": "sha256:" + hashlib.sha256(spec.source_path.read_bytes()).hexdigest() if spec.source_path and spec.source_path.is_file() else None},
+                        _observe("pap.schedule.skipped", job={"id": f"{spec.name}/{job.name}", "definition_version": "sha256:" + hashlib.sha256(spec.source_path.read_bytes()).hexdigest() if spec.source_path and spec.source_path.is_file() else None},
                                      agent={"id": spec.name}, attributes={"reason": "disabled", "tracking_class": spec.proactive_class})
                     continue
                 key = f"{spec.name}/{job.name}"
@@ -306,7 +285,7 @@ def due_jobs(
                     found.append(latest)
                     entry = {k: v for k, v in entry.items() if k == "notify_signature"}
                     if reserve:
-                        paplog.event("pap.schedule.due", job={
+                        _observe("pap.schedule.due", job={
                             "id": key, "definition_version": "sha256:" + hashlib.sha256(spec.source_path.read_bytes()).hexdigest()
                             if spec.source_path and spec.source_path.is_file() else None,
                         }, agent={"id": spec.name}, attributes={
@@ -379,11 +358,31 @@ def _looks_like_leaked_output(text: str) -> bool:
     return "```python" in text
 
 
+def _observe(event: str, **fields: Any) -> None:
+    """Failure in telemetry cannot undo an external send or a reservation."""
+    try:
+        paplog.event(event, **fields)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Cannot record %s (%s)", event, type(exc).__name__)
+
+
+def _append_audit(path: Path, event: dict[str, Any]) -> str:
+    try:
+        append_jsonl(path, event)
+        return ""
+    except Exception as exc:
+        error = type(exc).__name__
+        _observe("pap.delivery.audit", kind="operation", phase="failed", severity="ERROR",
+                 outcome={"status": "error"}, error={"type": error})
+        return error
+
+
 def _send_message(
     response: str,
     *,
     run_id: str,
     target: str | None,
+    message_id: str | None = None,
     channel: str | None = None,
     account: str | None = None,
     sender: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -401,9 +400,10 @@ def _send_message(
     message_metadata = {"channel": channel, "account": account, "target": target,
                         "content": {"sha256": hashlib.sha256(response.encode("utf-8")).hexdigest(), "bytes": len(response.encode("utf-8"))},
                         "action.effect": "send", "action.scope": "external"}
-    paplog.event("pap.message.send", kind="action", phase="started",
-                 execution=message_execution,
-                 attributes=message_metadata)
+    if message_id:
+        message_metadata["message_id"] = message_id
+    _observe("pap.message.send", kind="action", phase="started",
+             execution=message_execution, attributes=message_metadata)
     try:
         sent = command_runner(
             [
@@ -418,15 +418,16 @@ def _send_message(
             timeout=60,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        paplog.event("pap.message.send", kind="action", phase="failed", severity="ERROR",
-                     execution=message_execution, outcome={"status": "error"},
-                     duration_ms=(time.monotonic() - started) * 1000,
-                     error={"type": type(exc).__name__, "message": str(exc)}, attributes=message_metadata)
-        return "failed"
-    paplog.event("pap.message.send", kind="action", phase="completed" if sent.returncode == 0 else "failed",
-                 severity="INFO" if sent.returncode == 0 else "ERROR", execution=message_execution,
-                 outcome={"status": "ok" if sent.returncode == 0 else "error"}, duration_ms=(time.monotonic() - started) * 1000,
-                 attributes={**message_metadata, "exit_code": sent.returncode})
+        _observe("pap.message.send", kind="action", phase="failed", severity="ERROR",
+                 execution=message_execution, outcome={"status": "error"},
+                 duration_ms=(time.monotonic() - started) * 1000,
+                 error={"type": type(exc).__name__}, attributes=message_metadata)
+        return "unknown" if isinstance(exc, subprocess.TimeoutExpired) else "failed"
+    _observe("pap.message.send", kind="action", phase="completed" if sent.returncode == 0 else "failed",
+             severity="INFO" if sent.returncode == 0 else "ERROR", execution=message_execution,
+             outcome={"status": "ok" if sent.returncode == 0 else "error"},
+             duration_ms=(time.monotonic() - started) * 1000,
+             attributes={**message_metadata, "exit_code": sent.returncode})
     return "sent" if sent.returncode == 0 else "failed"
 
 
@@ -468,61 +469,100 @@ def _delivery_deadline(job: ProactiveJob, completed_at: datetime) -> datetime:
 def _queue_deferred_delivery(
     path: Path, *, run_id: str, job_key: str, response: str, deliver_at: datetime,
     target: str | None = None, channel: str | None = None, account: str | None = None,
-) -> None:
-    with _locked_delivery_queue(path) as entries:
-        entries.append({"run_id": run_id, "job_key": job_key, "response": response,
-                        "deliver_at": deliver_at.isoformat(),
-                        "target": target, "channel": channel, "account": account,
-                        "created_at": _now().isoformat(timespec="seconds")})
+    branch: str = "general",
+) -> str:
+    item = DeliveryQueue(path).enqueue(
+        run_id=run_id, job_key=job_key, branch=branch, response=response,
+        now=_now(), deliver_at=deliver_at, target=target, channel=channel, account=account,
+    )
+    return item["message_id"]
+
+
+def _queue_error(exc: Exception, item: dict[str, Any] | None = None) -> DeliveryResult:
+    error = type(exc).__name__
+    _observe("pap.delivery.queue", kind="operation", phase="failed", severity="ERROR",
+             outcome={"status": "error"}, error={"type": error})
+    if item:
+        return DeliveryResult.from_entry(item, "queue-error", error=error)
+    return DeliveryResult("queue-error", error=error)
+
+
+def _send_claimed(
+    queue: DeliveryQueue, attempt: dict[str, Any], now: datetime,
+    sender: Callable[..., subprocess.CompletedProcess[str]] | None,
+) -> DeliveryResult:
+    try:
+        outcome = _send_message(
+            attempt["response"], message_id=attempt["message_id"], run_id=attempt["run_id"],
+            target=attempt["target"], channel=attempt["channel"], account=attempt["account"],
+            sender=sender,
+        )
+    except Exception as exc:
+        # A transport that raises after accepting a message is not safe to retry.
+        outcome, error = "unknown", type(exc).__name__
+    else:
+        error = ""
+    try:
+        settled = queue.finish(attempt, outcome, now)
+    except Exception as exc:
+        # The durable sending claim blocks automatic replay if the ack write failed.
+        return DeliveryResult.from_entry(attempt, "deferred-unknown", error=type(exc).__name__)
+    status = "retrying" if settled["status"] == "pending" else settled["status"]
+    return DeliveryResult.from_entry(settled, f"deferred-{status}", error=error)
+
+
+def _audit_delivery(run_log: Path, result: DeliveryResult, *, configured: bool) -> DeliveryResult:
+    error = _append_audit(run_log, {
+        "event": "run.delivery", "run_id": result.run_id, "delivery": result.status,
+        "delivery_target_configured": configured, "message_id": result.message_id,
+        "branch": result.branch, "attempts": result.attempts, "delivery_error": result.error,
+    })
+    return replace(result, audit_error=error)
 
 
 def _drain_deferred_deliveries(
     path: Path, *, now: datetime, run_log: Path, target: str | None,
     sender: Callable[..., subprocess.CompletedProcess[str]] | None,
-) -> None:
-    if not path.exists():
-        return
-    with _locked_delivery_queue(path) as entries:
-        remaining = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                paplog.event("pap.delivery.queue", kind="operation", phase="failed", severity="ERROR",
-                             outcome={"status": "error"}, error={"type": "ValueError", "message": "queue entry must be a mapping"})
+) -> list[DeliveryResult]:
+    queue = DeliveryQueue(path)
+    try:
+        entries = queue.snapshot(now, due_only=True)
+    except Exception as exc:
+        return [_queue_error(exc)]
+    results = []
+    started = time.monotonic()
+    for item in entries:
+        if item["status"] == "unknown":
+            result = DeliveryResult.from_entry(item, "deferred-unknown")
+        else:
+            # An earlier entry might have spent a minute in the transport.
+            claim_time = now + timedelta(seconds=int(time.monotonic() - started))
+            try:
+                attempt = queue.claim(
+                    item["message_id"], claim_time, target=target,
+                    channel=os.environ.get("PAP_OPENCLAW_CHANNEL"),
+                    account=os.environ.get("PAP_OPENCLAW_ACCOUNT"),
+                )
+            except Exception as exc:
+                results.append(_queue_error(exc, item))
                 continue
-            run_id, job_key = entry.get("run_id"), entry.get("job_key")
-            response, deliver_at = entry.get("response"), _parse_time(entry.get("deliver_at"))
-            if (not isinstance(run_id, str) or not isinstance(job_key, str)
-                    or not isinstance(response, str) or deliver_at is None):
-                paplog.event("pap.delivery.queue", kind="operation", phase="failed", severity="ERROR",
-                             outcome={"status": "error"}, error={"type": "ValueError", "message": "malformed queue entry"})
-                continue
-            retry_after = _parse_time(entry.get("retry_after"))
-            if deliver_at > now or (retry_after is not None and retry_after > now):
-                remaining.append(entry)
-                continue
-            entry_target = entry.get("target") or target
-            sent = _send_message(response, run_id=run_id, target=entry_target,
-                                 channel=entry.get("channel") or None,
-                                 account=entry.get("account") or None, sender=sender)
-            if sent == "sent":
-                delivery = "deferred-sent"
-            else:
-                # A transient channel trouble must not silently drop an approved
-                # message: requeue with a bounded retry budget, then expire it
-                # loudly in the run log rather than keeping a stale message forever.
-                attempts = entry.get("attempts", 0)
-                attempts = attempts + 1 if isinstance(attempts, int) and attempts >= 0 else 1
-                if attempts >= MAX_DELIVERY_ATTEMPTS:
-                    delivery = "deferred-expired"
-                else:
-                    delivery = "deferred-retrying"
-                    entry["attempts"] = attempts
-                    entry["retry_after"] = (now + DELIVERY_RETRY_DELAY).isoformat(timespec="seconds")
-                    remaining.append(entry)
-            append_jsonl(run_log, {"event": "run.delivery", "run_id": run_id,
-                                   "delivery": delivery,
-                                   "delivery_target_configured": bool(entry_target)})
-        entries[:] = remaining
+            if not attempt:
+                continue  # another worker took it or already settled it
+            result = _send_claimed(queue, attempt, claim_time, sender)
+        results.append(_audit_delivery(run_log, result, configured=bool(item.get("target") or target)))
+    return results
+
+
+def list_deliveries(root: Path) -> list[DeliveryResult]:
+    entries = DeliveryQueue(root / DEFAULT_DELIVERY_QUEUE).snapshot(_now())
+    return [DeliveryResult.from_entry(item, item["status"]) for item in entries]
+
+
+def resolve_delivery(root: Path, mid: str, outcome: str, *, run_log: Path) -> DeliveryResult:
+    item = DeliveryQueue(root / DEFAULT_DELIVERY_QUEUE).resolve(mid, outcome, _now())
+    status = "retrying" if item["status"] == "pending" else item["status"]
+    result = DeliveryResult.from_entry(item, f"deferred-{status}")
+    return _audit_delivery(run_log, result, configured=True)
 
 
 def _dispatch_due_job(
@@ -540,7 +580,7 @@ def _dispatch_due_job(
     if not _begin_dispatch(state_path, due):
         return TickResult(due.key, due.slot.isoformat(timespec="minutes"), None, "claim-lost")
     dispatched_at = _now()
-    paplog.event("pap.schedule.dispatched", job={"id": due.key}, agent={"id": due.spec.name},
+    _observe("pap.schedule.dispatched", job={"id": due.key}, agent={"id": due.spec.name},
                  attributes={"scheduled_for": due.slot.isoformat(), "dispatched_at": dispatched_at.isoformat(), "jitter_minutes": due.jitter_minutes, "tracking_class": due.spec.proactive_class, "target_interval_s": _target_interval_seconds(due.job.schedule)})
     result = invoke(
         root=root,
@@ -567,7 +607,7 @@ def _dispatch_due_job(
         command=due.job.command,
     )
     if _owned_slot(load_json(state_path), due) is None:
-        append_jsonl(run_log, {"event": "run.delivery", "run_id": result.run_id,
+        _append_audit(run_log, {"event": "run.delivery", "run_id": result.run_id,
                                "delivery": "claim-lost", "claim_id": due.claim_id})
         return TickResult(due.key, due.slot.isoformat(timespec="minutes"), result, "claim-lost")
     target = due.job.delivery_target or target
@@ -593,7 +633,7 @@ def _dispatch_due_job(
                 political_delivery = "suppressed"
             else:
                 _queue_deferred_delivery(delivery_queue_path, run_id=result.run_id,
-                                         job_key=due.key, response=politics,
+                                         job_key=due.key, response=politics, branch="politics",
                                          deliver_at=deadline or completed_at, **route)
                 political_delivery = "deferred"
             response = general
@@ -631,7 +671,7 @@ def _dispatch_due_job(
     if political_delivery:
         delivery = (political_delivery if delivery == "silent"
                     else f"{delivery}+politics-{political_delivery}")
-    append_jsonl(run_log, {
+    _append_audit(run_log, {
         "event": "run.delivery",
         "run_id": result.run_id,
         "delivery": delivery,
@@ -658,12 +698,12 @@ def _settle_tick_error(
     due: DueJob, exc: Exception, *, state_path: Path, run_log: Path,
 ) -> TickResult:
     """Settle a job whose dispatch crashed as failed, without touching others."""
-    paplog.event("pap.tick.job_error", kind="operation", phase="failed", severity="ERROR",
+    _observe("pap.tick.job_error", kind="operation", phase="failed", severity="ERROR",
                  job={"id": due.key}, agent={"id": due.spec.name},
                  outcome={"status": "error"},
                  error={"type": type(exc).__name__, "message": str(exc)[:2000]},
                  attributes={"slot": due.slot.isoformat(timespec="minutes")})
-    append_jsonl(run_log, {"event": "tick.job_error", "job": due.key,
+    _append_audit(run_log, {"event": "tick.job_error", "job": due.key,
                            "slot": due.slot.isoformat(timespec="minutes"), "claim_id": due.claim_id,
                            "error": f"{type(exc).__name__}: {exc}"[:1000]})
     _settle_slot(state_path, due, {"last_run_id": None, "last_status": "failed",

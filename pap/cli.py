@@ -187,6 +187,23 @@ def _cmd_job_run(args: argparse.Namespace) -> int:
     return result.returncode
 
 
+def _cmd_delivery(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    try:
+        if args.delivery_command == "list":
+            results = scheduler_mod.list_deliveries(root)
+        else:
+            results = [scheduler_mod.resolve_delivery(
+                root, args.message_id, args.outcome, run_log=_path_under(root, args.runs),
+            )]
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    for result in results:
+        print(json.dumps(asdict(result), ensure_ascii=False))
+    return int(any(r.audit_error for r in results))
+
+
 def _cmd_tick(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     now = None
@@ -390,6 +407,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_tick.add_argument("--now", help="ISO timestamp override (testing/operations)")
     p_tick.add_argument("--dry-run", action="store_true", help="show due jobs without reserving/running")
     p_tick.set_defaults(func=_cmd_tick)
+
+    delivery = sub.add_parser("delivery", help="inspect or reconcile queued messages")
+    delivery_sub = delivery.add_subparsers(dest="delivery_command", required=True)
+    pending = delivery_sub.add_parser("list", help="list outstanding messages without their contents")
+    pending.add_argument("--root", default=".")
+    pending.set_defaults(func=_cmd_delivery)
+    resolve = delivery_sub.add_parser("resolve", help="record a verified outcome for an unknown send")
+    resolve.add_argument("message_id")
+    resolve.add_argument("--outcome", choices=["sent", "not-sent"], required=True)
+    resolve.add_argument("--root", default=".")
+    resolve.add_argument("--runs", type=Path, default=run_mod.DEFAULT_RUN_LOG)
+    resolve.set_defaults(func=_cmd_delivery)
 
     p_runs = sub.add_parser("runs", help="inspect append-only run history")
     p_runs.add_argument("run_id", nargs="?")

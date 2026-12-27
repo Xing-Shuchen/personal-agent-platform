@@ -60,6 +60,12 @@ The World Historian database defaults to `var/world-historian/chronicle.sqlite`.
 
 The Investment Specialist ledger defaults to `var/investment-specialist/ledger.sqlite` (or `${PAP_DATA_DIR}/investment-specialist/` when set); its watchlist, feeds, inbox, and snapshots all stay under that ignored directory. The optional online ingest stack (pdfplumber, pypdf, pypdfium2, feedparser, httpx — permissive licenses only) installs with `pip install -e '.[invest]'`; market quote backends (baostock/akshare/yfinance) are imported at runtime only when configured.
 
+### Delivery recovery
+
+Each queued branch has a stable message ID. PAP records each attempt before calling OpenClaw, retains up to 1,024 recent receipts without message text or recipient, and preserves damaged queues beside the original as `delivery-queue.json.corrupt-*`. The queue contains private content. Keep it and any recovery files under ignored `var/state/`.
+
+Use `pap delivery list` to see outstanding message IDs and statuses. A timeout or an interrupted send can leave an `unknown` outcome. PAP will not retry it automatically. Check the channel history first. Run `pap delivery resolve ID --outcome sent` to acknowledge delivery, or `pap delivery resolve ID --outcome not-sent` to allow the next eligible retry within the three-attempt budget. Neither command sends a message.
+
 ### Weekly note conflicts
 
 Personal Historian replaces a weekly Obsidian note only when its path and content match the previous publication receipt. A first-time collision, a legacy note without a receipt, or a manual edit leaves the note intact. On `projection_conflict`, compare the private draft at `metadata.pending_path` with the vault note. To resume automatic updates, move the annotated copy to a separate filename, rerun the renderer for that week, and keep manual notes in the separate file.
