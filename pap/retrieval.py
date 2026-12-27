@@ -53,6 +53,7 @@ def local_embedding(text: str, *, dimensions: int = 256) -> list[float]:
 _TRANSFORMER = None
 _TRANSFORMER_FAILED = False
 TRANSFORMER_MODEL_ID = "intfloat/multilingual-e5-small"
+HASH_MODEL_ID = "pap-local-hash-v1"
 
 
 def transformer_embedding(text: str, *, model_id: str = TRANSFORMER_MODEL_ID) -> list[float] | None:
@@ -76,7 +77,7 @@ def embedding(text: str) -> tuple[str, list[float]]:
     vector = transformer_embedding(text)
     if vector is not None:
         return TRANSFORMER_MODEL_ID, vector
-    return "pap-local-hash-v1", local_embedding(text)
+    return HASH_MODEL_ID, local_embedding(text)
 
 
 def cosine(a: Sequence[float], b: Sequence[float]) -> float:
@@ -231,7 +232,7 @@ def rank_score(f: PairFeatures, *, profile: str = "serendipity") -> float:
     score = sum(rrf(i + 1) for i, _ in enumerate(channels))
     score += .18 * f.domain_distance + .14 * f.temporal_distance_norm + .14 * f.mechanism_delta + .10 * f.evidence_quality + .10 * f.exploration_bonus
     if profile == "serendipity": score -= .20 * int(f.topic_same)
-    else: score += .25 * f.verification_quality
+    else: score += .25 * f.verification_quality + .20 * max(0.0, f.semantic_similarity)
     return score - .25 * f.prior_rejection_penalty - .20 * f.prior_delivery_penalty
 
 

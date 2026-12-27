@@ -358,3 +358,109 @@ def test_exploration_reserve_uses_only_full_qualified_candidates(tmp_path, monke
         assert match["retrieval"]["features"]["semantic_similarity"] == pytest.approx(1)
     finally:
         idx.close()
+
+
+def test_intelligence_ranks_before_truncation_and_tracks_only_selected_evidence(tmp_path, monkeypatch):
+    from pap import cognition
+
+    vault = tmp_path / "vault"
+    write(vault, "1Project/plan.md", "Local planning needs evidence of a regional market disruption. " * 6)
+    for n in range(12):
+        write(vault, f"2Area/41 新闻及事件/{n:02d}.md",
+              f"---\nthread_id: t{n}\n---\n" + f"External macroeconomic development number {n:02d} affects prices. " * 6)
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "1")
+    def encode(text):
+        if "11" in text or "planning" in text:
+            return cognition.TRANSFORMER_MODEL_ID, [1.0, 0.0]
+        return cognition.TRANSFORMER_MODEL_ID, [0.6, 0.8]
+    monkeypatch.setattr(cognition, "embedding", encode)
+    monkeypatch.setattr(cognition, "select_stratified",
+                        lambda rows, **kw: sorted(rows, key=lambda r: r["source_path"]))
+    idx = Index(tmp_path / "index.db")
+    try:
+        idx.build(vault)
+        pack = idx.shadow_pack("intelligence", "ranked")
+        matches = pack["matches"]
+        assert len(matches) == 10
+        assert idx.get(matches[0]["world_evidence_id"])["source_path"].endswith("/11.md")
+        assert matches[0]["retrieval"]["fused_score"] > matches[-1]["retrieval"]["fused_score"]
+        assert pack["world_deltas"] == [m["world_evidence_id"] for m in matches]
+        assert pack["retrieval_summary"]["raw_pair_count"] == 12
+        assert pack["retrieval_summary"]["embedding_state"] == "healthy"
+        assert pack["comparison"]["after_context_pack"]["candidate_evidence_count"] == 11
+    finally:
+        idx.close()
+
+
+@pytest.mark.parametrize("mode", ["disabled", "hash", "missing", "stale", "invalid", "mixed"])
+def test_retrieval_distinguishes_disabled_fallback_and_incomplete_embeddings(tmp_path, monkeypatch, mode):
+    from pap import cognition
+
+    vault = tmp_path / "vault"
+    write(vault, "1Project/plan.md", "Traffic signals and engineering decisions affect bicycle safety. " * 4)
+    write(vault, "2Area/41 新闻及事件/world.md",
+          "---\nthread_id: w\n---\n" + "Remote signals from the galaxy were recorded by astronomers. " * 5)
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "1")
+    calls = []
+    def encode(text):
+        calls.append(text)
+        fallback = mode == "hash" or (mode == "mixed" and "Traffic" in text)
+        return ("pap-local-hash-v1" if fallback else cognition.TRANSFORMER_MODEL_ID), [1.0, 0.0]
+    monkeypatch.setattr(cognition, "embedding", encode)
+    idx = Index(tmp_path / "index.db")
+    try:
+        idx.build(vault)
+        assert len(calls) == 2
+        idx.build(vault)
+        assert len(calls) == 2
+        if mode == "disabled":
+            monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+        if mode in ("missing", "stale", "invalid"):
+            statement = {"missing": "DELETE FROM evidence_embeddings",
+                         "stale": "UPDATE evidence_embeddings SET text_hash='obsolete'",
+                         "invalid": "UPDATE evidence_embeddings SET vector_json='oops'"}[mode]
+            with idx.db:
+                idx.db.execute(statement + " WHERE rowid=(SELECT min(rowid) FROM evidence_embeddings)")
+        for kind in ("serendipity", "intelligence"):
+            pack = idx.shadow_pack(kind, kind)
+            summary = pack["retrieval_summary"]
+            assert summary["embedding_state"] == ("disabled" if mode == "disabled" else "degraded")
+            assert summary["embedding_degraded"] == (mode != "disabled")
+            assert summary["embedding_missing"] == int(mode in ("missing", "stale", "invalid"))
+            assert summary["embedding_fallback_reason"]
+            pair, = pack.get("matches", pack.get("candidates"))
+            assert "semantic" not in pair["retrieval"]["channels"]
+            assert pair["retrieval"]["features"]["semantic_similarity"] == 0.0
+    finally:
+        idx.close()
+
+
+def test_full_reencoding_does_not_erase_feedback_or_modify_a_dry_run(tmp_path, monkeypatch):
+    from pap import cognition
+
+    vault, path = tmp_path / "vault", tmp_path / "index.db"
+    write(vault, "1Project/a.md", "Plans for a new field study in the coastal area. " * 3)
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "1")
+    monkeypatch.setattr(cognition, "embedding", lambda _: ("pap-local-hash-v1", [1.0]))
+    idx = Index(path)
+    first = idx.build(vault)
+    idx.record_rejection(run_id="old", agent="serendipity", candidate_id="one",
+                         evidence_ids=[], family_ids=["one", "two"], recall_channels=["lexical"],
+                         reason_code="OBVIOUS_CONNECTION")
+    idx.close()
+    monkeypatch.setattr(cognition, "embedding", lambda _: (cognition.TRANSFORMER_MODEL_ID, [1.0]))
+    command = ["--vault", str(vault), "--db", str(path), "index", "--full"]
+    assert main([*command, "--dry-run"]) == 0
+    idx = Index(path)
+    try:
+        assert idx.complete_generation() == first["generation"]
+        assert idx.shadow_pack("serendipity", "dry")["retrieval_summary"]["embedding_degraded"]
+    finally:
+        idx.close()
+    assert main(command) == 0
+    idx = Index(path)
+    try:
+        assert idx.shadow_pack("serendipity", "new")["retrieval_summary"]["embedding_state"] == "healthy"
+        assert idx.rebuild_derived_state()["rejection_events"] == 1
+    finally:
+        idx.close()

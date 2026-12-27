@@ -10,6 +10,7 @@ import argparse
 from functools import wraps
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -22,7 +23,7 @@ from typing import Any, Iterable, Mapping
 from paplog import observe as paplog
 from pap import feedback
 from pap.state import iter_jsonl
-from pap.retrieval import (TRANSFORMER_MODEL_ID, PairFeatures, cosine, embedding, hard_filter, pair_features, pair_family_key,
+from pap.retrieval import (HASH_MODEL_ID, TRANSFORMER_MODEL_ID, PairFeatures, cosine, embedding, hard_filter, pair_features, pair_family_key,
                             rank_score, select_stratified, time_bucket as _time_bucket,
                             terms as retrieval_terms, cooldown_active)
 
@@ -329,13 +330,12 @@ class Index:
         return wrapped
 
     @_observed_build.__func__
-    def build(self, vault: Path, *, dry_run: bool = False) -> dict[str, Any]:
+    def build(self, vault: Path, *, dry_run: bool = False, full: bool = False) -> dict[str, Any]:
         if not vault.is_dir():
             raise FileNotFoundError(f"Vault directory unavailable: {vault}")
         files = sorted(p for p in vault.rglob("*.md") if not any(x in SKIP for x in p.relative_to(vault).parts))
         if dry_run: return {"candidates": len(files), "dry_run": True}
         seen: set[str] = set(); skipped = failed = identity_conflicts = 0
-        embeddings_enabled = self.retrieval_flags()["candidate_retrieval_embeddings_enabled"]
         version = json.dumps([SCHEMA_VERSION, SCANNER_VERSION, SEGMENTER_VERSION, PROVENANCE_RULES_VERSION])
         try:
             # BEGIN IMMEDIATE lives inside the try on purpose: lock contention
@@ -370,7 +370,7 @@ class Index:
                     "SELECT current_path, content_hash, current_revision, deleted, intrinsic_id, "
                     "projection_version FROM documents WHERE document_id=?", (doc_id,),
                 ).fetchone()
-                if (old and not old["deleted"] and old["content_hash"] == content_hash
+                if (not full and old and not old["deleted"] and old["content_hash"] == content_hash
                         and old["projection_version"] == version and old["intrinsic_id"] == intrinsic
                         and (old["current_path"] == path or (
                             Path(old["current_path"]).parent == Path(path).parent
@@ -424,12 +424,6 @@ class Index:
                     anchor = f"h{unit.ordinal}"; family = "evf_" + digest(doc_id + anchor)[:24]; evidence_id = family + f":r{rev}"; synth = int(unit_c.pop("already_synthesized", 0) or ("对影成" in unit.heading)); field = {"classification":"source_adapter","heading_path":"markdown_structure","spans":"markdown_structure","timestamps":"frontmatter","permissions":"deterministic_rule"}
                     derived = int(unit_c["source_type"] == "world_historian_thread" or any(x in unit.heading.lower() for x in ("weekly", "monthly", "周报", "月报", "总结")))
                     self.db.execute("INSERT INTO evidence_units VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (evidence_id,family,rev,doc_id,path,unit_c["source_type"],unit_c["voice"],unit_c["origin_type"],unit_c["assertion_kind"],"conservative",unit.heading,unit.start,unit.end,anchor,unit.text,digest(unit.text),digest(normalize(unit.text)),json.dumps(ts,ensure_ascii=False),str(meta.get("status") or ""),str(meta.get("sensitivity") or "S1_personal"),None,derived,synth,unit_c["retrieval_only"],unit_c["requires_source_verification"],json.dumps({"fields":field,"permissions":permissions(unit_c)},ensure_ascii=False),SEGMENTER_VERSION,f"typed-rules-v{PROVENANCE_RULES_VERSION}",SCHEMA_VERSION,generation,1))
-                    if embeddings_enabled:
-                        # PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED=0 must also
-                        # disable build-time embedding, not only the pair lookup.
-                        embedding_hash = digest(normalize(unit.text))
-                        embedding_model, embedding_vector = embedding(unit.text)
-                        self.db.execute("INSERT OR IGNORE INTO evidence_embeddings VALUES(?,?,?,?,?,?)", (evidence_id, embedding_model, embedding_hash, len(embedding_vector), json.dumps(embedding_vector, separators=(",", ":")), now()))
                     self.db.execute("INSERT INTO evidence_fts(evidence_id,text,heading,source_path) VALUES(?,?,?,?)", (evidence_id,unit.text,unit.heading,path))
                     for link in WIKILINK.findall(unit.text):
                         target = link.split("|",1)[0].split("#",1)[0]
@@ -514,26 +508,68 @@ class Index:
     def _family_state(self) -> dict[str, dict[str, Any]]:
         return {r["family_id"]: dict(r) for r in self.db.execute("SELECT * FROM evidence_family_state")}
 
-    def _embedding(self, evidence_id: str) -> list[float] | None:
-        if not self.retrieval_flags()["candidate_retrieval_embeddings_enabled"]:
-            return None
-        row = self.db.execute("SELECT vector_json FROM evidence_embeddings WHERE evidence_id=? ORDER BY created_at DESC LIMIT 1", (evidence_id,)).fetchone()
-        return json.loads(row[0]) if row else None
-
     def _ensure_embeddings(self) -> None:
-        """Incrementally populate the configured local transformer cache."""
+        """Encode active text once, including when only the local fallback is available."""
         if not self.retrieval_flags()["candidate_retrieval_embeddings_enabled"]:
             return
-        rows = self.db.execute("SELECT evidence_id,text,normalized_hash FROM evidence_units WHERE active=1 AND retrieval_only=0").fetchall()
+        rows = self.db.execute(
+            """SELECT u.evidence_id,u.text,u.normalized_hash FROM evidence_units u
+               WHERE u.active=1 AND NOT EXISTS (
+                   SELECT 1 FROM evidence_embeddings e WHERE e.evidence_id=u.evidence_id
+                   AND e.model_id IN (?,?) AND e.text_hash=u.normalized_hash
+                   AND json_valid(e.vector_json) AND json_array_length(e.vector_json)=e.dim AND e.dim>0
+               )""", (TRANSFORMER_MODEL_ID, HASH_MODEL_ID)).fetchall()
         for row in rows:
-            if self.db.execute("SELECT 1 FROM evidence_embeddings WHERE evidence_id=? AND model_id=? AND text_hash=? LIMIT 1", (row["evidence_id"], TRANSFORMER_MODEL_ID, row["normalized_hash"])).fetchone():
-                continue
             model_id, vector = embedding(row["text"])
-            self.db.execute("INSERT OR IGNORE INTO evidence_embeddings VALUES(?,?,?,?,?,?)", (row["evidence_id"], model_id, row["normalized_hash"], len(vector), json.dumps(vector, separators=(",", ":")), now()))
+            self.db.execute("INSERT OR REPLACE INTO evidence_embeddings VALUES(?,?,?,?,?,?)",
+                            (row["evidence_id"], model_id, row["normalized_hash"], len(vector),
+                             json.dumps(vector, separators=(",", ":")), now()))
 
-    def _embedding_model(self) -> str:
-        row = self.db.execute("SELECT model_id, count(*) AS n FROM evidence_embeddings GROUP BY model_id ORDER BY n DESC LIMIT 1").fetchone()
-        return row["model_id"] if row else "unavailable"
+    def _vectors(self, rows) -> tuple[dict[str, list[float]], dict[str, Any]]:
+        """Select current, compatible vectors once for this pack's sampled evidence."""
+        ids = sorted({r["evidence_id"] for r in rows})
+        if not self.retrieval_flags()["candidate_retrieval_embeddings_enabled"]:
+            return {}, {"embedding_state": "disabled", "embedding_degraded": False,
+                        "embedding_model": "disabled", "embedding_missing": 0,
+                        "embedding_fallback_reason": "disabled", "embedding_coverage": 0.0}
+        vectors = {}
+        fallback = set()
+        for rid, model, dim, raw in self.db.execute(
+            """SELECT e.evidence_id,e.model_id,e.dim,e.vector_json FROM evidence_embeddings e
+               JOIN evidence_units u ON u.evidence_id=e.evidence_id AND u.normalized_hash=e.text_hash
+               WHERE u.active=1 AND e.evidence_id IN (SELECT value FROM json_each(?))
+               AND e.model_id IN (?,?)""", (json.dumps(ids), TRANSFORMER_MODEL_ID, HASH_MODEL_ID)):
+            try:
+                vector = json.loads(raw)
+                if (not isinstance(vector, list) or not dim or len(vector) != dim
+                        or not all(type(x) in (float, int) and math.isfinite(x) for x in vector)):
+                    continue
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if model == TRANSFORMER_MODEL_ID:
+                vectors[rid] = vector
+            else:
+                fallback.add(rid)
+
+        # The hash fallback is lexical evidence and cannot supply semantic scores.
+        fallback.difference_update(vectors)
+        missing = len(ids) - len(vectors) - len(fallback)
+        reasons = []
+        if missing or not ids:
+            reasons.append("missing_vectors" if ids else "no_evidence")
+        if fallback:
+            reasons.append("hash_fallback")
+        if len({len(v) for v in vectors.values()}) > 1:
+            reasons.append("inconsistent_dimensions")
+        model = TRANSFORMER_MODEL_ID if vectors else (HASH_MODEL_ID if fallback else "unavailable")
+        if fallback and vectors:
+            model = "mixed"
+        return vectors, {
+            "embedding_state": "degraded" if reasons else "healthy", "embedding_degraded": bool(reasons),
+            "embedding_model": model, "embedding_missing": missing, "embedding_fallback_count": len(fallback),
+            "embedding_fallback_reason": ",".join(reasons) or None,
+            "embedding_coverage": len(vectors) / max(1, len(ids)),
+        }
 
     def _mark_explored(self, rows: Iterable[sqlite3.Row], at: str) -> None:
         for row in rows:
@@ -603,7 +639,7 @@ class Index:
         seen.add(key)
         return key
 
-    def _pair_candidates(self, run_id: str, count: int = 8) -> tuple[list[dict[str, Any]], dict[str, int], str]:
+    def _pair_candidates(self, run_id: str, count: int = 8) -> tuple[list, dict, str, dict]:
         generation = self.complete_generation()
         seed = digest(f"{run_id}:{generation}:retrieval-v1")
         rng = random.Random(seed)
@@ -613,6 +649,7 @@ class Index:
         self_rows = list(select_stratified(self_pool, seed=seed + ":self", limit=24, state=state))
         other_rows = list(select_stratified(other_pool, seed=seed + ":other", limit=32, state=state))
         self._mark_explored(self_rows + other_rows, now())
+        vectors, diagnostics = self._vectors(self_rows + other_rows)
         candidates: list[dict[str, Any]] = []; excluded = {"same_family":0,"already_synthesized":0,"weak_provenance":0,"duplicate":0}
         seen: set[str] = set()
         for left in self_rows[:70]:
@@ -625,7 +662,7 @@ class Index:
                 # Exploration is an independent recall channel. A pair with no
                 # lexical overlap is valid if it is selected from distinct,
                 # substantive families; lexical overlap is never an admission gate.
-                semantic_similarity = cosine(self._embedding(left["evidence_id"]) or [], self._embedding(right["evidence_id"]) or [])
+                semantic_similarity = cosine(vectors.get(left["evidence_id"], []), vectors.get(right["evidence_id"], []))
                 channels = ["lexical", "bm25"] if shared else ["explore"]
                 if semantic_similarity >= 0.12:
                     channels.append("semantic")
@@ -668,7 +705,8 @@ class Index:
             for family in item["family_ids"]: family_counts[family] = family_counts.get(family, 0) + 1
         # The exploration reserve is sampled from qualified pairs above.
         # An empty result is meaningful and must survive into the context pack.
-        return selected, excluded, seed
+        diagnostics["raw_pair_count"] = len(self_rows) * len(other_rows)
+        return selected, excluded, seed, diagnostics
 
     def shadow_pack(self, kind: str, run_id: str | None = None) -> dict[str, Any]:
         """Build, persist, and audit a non-production ContextPack; never calls a model."""
@@ -677,10 +715,24 @@ class Index:
         if generation is None: raise ValueError("index has no COMPLETE generation")
         run_id = run_id or f"shadow_{kind}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
         if kind == "serendipity":
-            candidates, excluded, seed = self._pair_candidates(run_id, 8)
+            candidates, excluded, seed, diagnostics = self._pair_candidates(run_id, 8)
             eligible = self.db.execute("SELECT count(*) FROM evidence_units WHERE active=1 AND retrieval_only=0").fetchone()[0]
             families = self.db.execute("SELECT count(DISTINCT evidence_family_id) FROM evidence_units WHERE active=1 AND retrieval_only=0").fetchone()[0]
-            pack: dict[str, Any] = {"schema":"serendipity.context-pack.v1","run_id":run_id,"index_generation":generation,"rng_seed":"sha256:"+seed,"window":{"mode":"index-current"},"budget":{"initial_tokens":8000,"max_expansions":4,"max_expansion_tokens":1200,"max_total_tool_tokens":5000,"final_tokens":1200},"seeds":sorted({x["left_evidence_id"] for x in candidates})[:6],"candidates":candidates[:8],"excluded":excluded,"retrieval_summary":{"eligible_evidence_count":eligible,"eligible_family_count":families,"seed_count":len(set(x["left_evidence_id"] for x in candidates)),"raw_pair_count":sum(excluded.values()) + len(candidates),"hard_filtered_count":sum(v for k,v in excluded.items() if k in {"title_only","structure_only","template_only","insufficient_body","stopword_only_collision","duplicate_content","same_family_trivial","same_topic_no_mechanism_delta","unverified_source"}),"llm_candidate_count":len(candidates[:8]),"embedding_degraded":not self.retrieval_flags()["candidate_retrieval_embeddings_enabled"],"silence_class":"NORMAL_SILENCE" if candidates else "HARD_FILTER_STARVATION","flags":self.retrieval_flags()},"versions":{"schema":SCHEMA_VERSION,"segmenter":SEGMENTER_VERSION,"retrieval_policy":"v0.6","embedding":self._embedding_model()}}
+            filters = {"title_only", "structure_only", "template_only", "insufficient_body",
+                       "stopword_only_collision", "duplicate_content", "same_family_trivial",
+                       "same_topic_no_mechanism_delta", "unverified_source"}
+            seeds = sorted({x["left_evidence_id"] for x in candidates})[:6]
+            pack: dict[str, Any] = {
+                "schema": "serendipity.context-pack.v1", "rng_seed": "sha256:" + seed,
+                "window": {"mode": "index-current"},
+                "budget": {"initial_tokens": 8000, "max_expansions": 4, "max_expansion_tokens": 1200,
+                           "max_total_tool_tokens": 5000, "final_tokens": 1200},
+                "seeds": seeds, "candidates": candidates,
+                "retrieval_summary": {"eligible_evidence_count": eligible, "eligible_family_count": families,
+                                      "seed_count": len(seeds), "llm_candidate_count": len(candidates),
+                                      "hard_filtered_count": sum(v for k, v in excluded.items() if k in filters),
+                                      "silence_class": "NORMAL_SILENCE"},
+            }
         else:
             seed = digest(f"{run_id}:{generation}:retrieval-v1")
             worlds = [r for r in self._candidate_rows("system") if r["assertion_kind"] in {"claim","question","summary"}]
@@ -688,13 +740,14 @@ class Index:
             worlds = list(select_stratified(worlds, seed=seed + ":world", limit=32, state=self._family_state()))
             targets = list(select_stratified(targets, seed=seed + ":personal", limit=24, state=self._family_state()))
             self._mark_explored(worlds + targets, now())
+            vectors, diagnostics = self._vectors(worlds + targets)
             matches = []
             excluded = {}
             seen: set[str] = set()
             for world in worlds:
                 for personal in targets:
-                    similarity = cosine(self._embedding(world["evidence_id"]) or [],
-                                        self._embedding(personal["evidence_id"]) or [])
+                    similarity = cosine(vectors.get(world["evidence_id"], []),
+                                        vectors.get(personal["evidence_id"], []))
                     channels = ["semantic", "explore"] if similarity >= 0.12 else ["explore"]
                     features = pair_features(world, personal, channels=channels, semantic_similarity=similarity,
                                              exploration_bonus=1.0)
@@ -704,8 +757,33 @@ class Index:
                     relation = {"question":"answers_question", "belief":"updates_belief", "decision":"changes_decision_input", "interpretation":"updates_belief", "observation":"changes_project_assumption"}.get(personal["assertion_kind"], "closes_uncertainty")
                     shared=sorted(retrieval_terms(world["text"]) & retrieval_terms(personal["text"]))
                     matches.append({"candidate_id":"cand_" + digest(world["evidence_id"] + "|" + personal["evidence_id"])[:16],"pair_key":key,"family_ids":[world["evidence_family_id"], personal["evidence_family_id"]],"left_evidence_id":world["evidence_id"],"right_evidence_id":personal["evidence_id"],"world_evidence_id":world["evidence_id"],"personal_evidence_id":personal["evidence_id"],"match_reason":{"shared_terms":shared[:8],"retrieval_channels":channels},"relation_type":relation,"possible_update_type":relation,"urgency":"unknown","retrieval":{"channels":features.recall_channels,"fused_score":rank_score(features, profile="intelligence"),"features":features.as_dict()}})
-            pack={"schema":"intelligence.context-pack.v1","run_id":run_id,"index_generation":generation,"world_watermark":None,"budget":{"initial_tokens":6000,"max_expansions":3,"max_expansion_tokens":1200,"max_total_tool_tokens":4000},"world_deltas":[r["evidence_id"] for r in worlds[:10]],"personal_match_targets":[r["evidence_id"] for r in targets[:6]],"matches":matches[:10],"excluded":excluded,"retrieval_summary":{"eligible_world_evidence":len(worlds),"eligible_personal_hooks":len(targets),"raw_pair_count":len(worlds)*len(targets),"llm_candidate_count":len(matches[:10]),"embedding_degraded":not self.retrieval_flags()["candidate_retrieval_embeddings_enabled"],"flags":self.retrieval_flags()},"versions":{"schema":SCHEMA_VERSION,"segmenter":SEGMENTER_VERSION,"retrieval_policy":"v0.6","embedding":self._embedding_model()}}
+            # Select by score first. All references and cost estimates must
+            # describe the final set, even when the best pair was visited last.
+            matches.sort(key=lambda item: (-item["retrieval"]["fused_score"], item["candidate_id"]))
+            chosen = []
+            hooks = {}
+            for match in matches:
+                hook = match["personal_evidence_id"]
+                if hook not in hooks and len(hooks) == 6:
+                    continue
+                hooks[hook] = None
+                chosen.append(match)
+                if len(chosen) == 10:
+                    break
+            pack = {
+                "schema": "intelligence.context-pack.v1", "world_watermark": None,
+                "budget": {"initial_tokens": 6000, "max_expansions": 3, "max_expansion_tokens": 1200,
+                           "max_total_tool_tokens": 4000},
+                "world_deltas": list(dict.fromkeys(item["world_evidence_id"] for item in chosen)),
+                "personal_match_targets": list(hooks), "matches": chosen,
+                "retrieval_summary": {"eligible_world_evidence": len(worlds), "eligible_personal_hooks": len(targets),
+                                      "raw_pair_count": len(worlds) * len(targets), "llm_candidate_count": len(chosen)},
+            }
+        pack.update(run_id=run_id, index_generation=generation, excluded=excluded,
+                    versions={"schema": SCHEMA_VERSION, "segmenter": SEGMENTER_VERSION,
+                              "retrieval_policy": "v0.6", "embedding": diagnostics["embedding_model"]})
         summary = pack["retrieval_summary"]
+        summary.update(diagnostics, flags=self.retrieval_flags())
         if not summary["llm_candidate_count"]:
             dominant = max((k for k, v in excluded.items() if v), key=excluded.get, default=None)
             summary["dominant_exclusion"] = dominant
@@ -733,14 +811,14 @@ def main(argv: list[str] | None = None) -> int:
     parser=argparse.ArgumentParser(prog="pap cognition", description="Local derived evidence index")
     parser.add_argument("--vault", type=Path, default=Path(os.environ.get("PAP_VAULT", Path.home()/"Documents/Obsidian")))
     parser.add_argument("--db", type=Path)
-    sub=parser.add_subparsers(dest="cmd",required=True); sub.add_parser("status"); pindex=sub.add_parser("index"); pindex.add_argument("--dry-run",action="store_true"); pindex.add_argument("--full",action="store_true",help="rebuild only the derived cognitive SQLite database"); pe=sub.add_parser("evidence"); pe.add_argument("evidence_id"); pe.add_argument("--excerpt",type=int,default=DEFAULT_EXCERPT); ps=sub.add_parser("search"); ps.add_argument("query"); ps.add_argument("--limit",type=int,default=10); ps.add_argument("--source-type"); ps.add_argument("--voice"); pshadow=sub.add_parser("shadow",help="build a non-production ContextPack"); pshadow.add_argument("kind",choices=("serendipity","intelligence")); pshadow.add_argument("--run-id")
+    sub=parser.add_subparsers(dest="cmd",required=True); sub.add_parser("status"); pindex=sub.add_parser("index"); pindex.add_argument("--dry-run",action="store_true"); pindex.add_argument("--full",action="store_true",help="rebuild evidence and embeddings while retaining feedback"); pe=sub.add_parser("evidence"); pe.add_argument("evidence_id"); pe.add_argument("--excerpt",type=int,default=DEFAULT_EXCERPT); ps=sub.add_parser("search"); ps.add_argument("query"); ps.add_argument("--limit",type=int,default=10); ps.add_argument("--source-type"); ps.add_argument("--voice"); pshadow=sub.add_parser("shadow",help="build a non-production ContextPack"); pshadow.add_argument("kind",choices=("serendipity","intelligence")); pshadow.add_argument("--run-id")
     args=parser.parse_args(argv); vault=args.vault.expanduser().resolve(); db=(args.db or default_index(vault)).expanduser(); index=Index(db)
     try:
         if args.cmd=="status": result=index.status()
         elif args.cmd=="index":
-            if args.full:
-                index.close(); db.unlink(missing_ok=True); index=Index(db)
-            result=index.build(vault,dry_run=args.dry_run)
+            # Re-encode as a new generation inside the build transaction.
+            # Feedback and delivery receipts share this database.
+            result = index.build(vault, dry_run=args.dry_run, full=args.full)
         elif args.cmd=="evidence": result=index.get(args.evidence_id,args.excerpt) or {"error":"not found"}
         elif args.cmd=="search": result=index.search(args.query,limit=args.limit,source_type=args.source_type,voice=args.voice)
         else:
