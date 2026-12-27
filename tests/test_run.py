@@ -1080,7 +1080,9 @@ def test_terminal_assistant_reads_completed_transcript(tmp_path, monkeypatch):
 def test_configured_job_environment_does_not_skip(tmp_path, monkeypatch):
     from pap.spec import ProactiveJob
     spec = load_spec(make_agent(tmp_path))
-    spec.jobs = [ProactiveJob("sample-job", "* * * * *", "sample-skill", requires_env=["PAP_TEST_REQUIRED"])]
+    spec.jobs = [ProactiveJob("sample-job", "* * * * *", "sample-skill",
+                              requires_env=["PAP_TEST_REQUIRED"], delivery_channel="from-job")]
+    monkeypatch.setenv("PAP_OPENCLAW_CHANNEL", "env-channel")
     monkeypatch.setenv("PAP_TEST_REQUIRED", "configured")
     calls = []
     def runner(command, **kwargs):
@@ -1090,6 +1092,7 @@ def test_configured_job_environment_does_not_skip(tmp_path, monkeypatch):
                     run_log=tmp_path / "runs.jsonl", command_runner=runner)
     assert result.status == "success"
     assert len(calls) == 1
+    assert calls[0][calls[0].index("--channel") + 1] == "from-job"
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])

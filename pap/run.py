@@ -448,8 +448,6 @@ def invoke(
     terminal_probe: Callable[[str, str], str | None] | None = None,
 ) -> RunResult:
     """Invoke one installed-in-repo profile skill through its declared runner."""
-    route = resolve_route(job)
-    channel = route.channel
     root = Path(root).resolve()
     profile_dir = root / "agents" / spec.name / "profile"
     skill_file = profile_dir / "skills" / skill / "SKILL.md"
@@ -495,6 +493,8 @@ def invoke(
     if job is None and job_name:
         # Older library callers pass only the short job name in the trigger.
         job = next((item for item in spec.jobs if item.name == job_name), None)
+    route = resolve_route(job)
+    channel = route.channel
     missing = [key for key in job.requires_env if not os.environ.get(key, "").strip()] if job else []
     config_error = ""
     agent_metadata = {"id": spec.name}
