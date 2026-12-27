@@ -101,7 +101,21 @@ def parse_deliver_at(value: str) -> tuple[int, int, str | None]:
 
 
 def load_spec(path: Path) -> AgentSpec:
-    """Parse and validate a single agent.yaml file."""
+    """Validate a standalone manifest with no local overrides."""
+    spec = _parse_spec(path)
+    _validate_active_jobs(spec)
+    return spec
+
+
+def _validate_active_jobs(spec: AgentSpec) -> None:
+    for job in spec.jobs:
+        if spec.enabled and job.enabled and job.runner == "opencode" and not job.model:
+            raise SpecError(f"{spec.source_path}: job {job.name!r}: model required for runner 'opencode' "
+                            "in the manifest or local configuration")
+
+
+def _parse_spec(path: Path) -> AgentSpec:
+    """Validate structure before resolving machine-local routes."""
     path = Path(path)
     try:
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -155,7 +169,9 @@ def load_spec(path: Path) -> AgentSpec:
     if proactive is not None:
         if not isinstance(proactive, dict):
             raise _err(path, "spec.proactive: must be a mapping")
-        proactive_enabled = bool(proactive.get("enabled", False))
+        proactive_enabled = proactive.get("enabled", False)
+        if not isinstance(proactive_enabled, bool):
+            raise _err(path, "spec.proactive.enabled: must be a boolean")
         if proactive_enabled:
             proactive_class = proactive.get("class")
             if proactive_class not in ("conversational", "ambient"):
@@ -260,22 +276,18 @@ def load_spec(path: Path) -> AgentSpec:
                         raise _err(path, f"{where}.model: cannot be set with runner 'command'")
                 elif command is not None:
                     raise _err(path, f"{where}.command: can only be set with runner 'command'")
-                if job_runner == "opencode":
-                    # OpenCode's CLI selection is provider/model; do not let an
-                    # ambiguous agent-level default silently select a model.
-                    if not isinstance(job_model, str) or job_model.count("/") != 1 or any(
-                        not part.strip() for part in job_model.split("/", 1)
-                    ):
-                        raise _err(path, f"{where}.model: required for runner 'opencode' and must be '<provider>/<model>'")
-                    # ``attach_to_session`` is OpenClaw-specific and is ignored
-                    # by OpenCode's isolated one-shot ``run`` invocation.
+                if job_runner == "opencode" and job_model is not None and not _is_provider_model(job_model):
+                    raise _err(path, f"{where}.model: must be '<provider>/<model>' for runner 'opencode'")
+                attach = raw.get("attach_to_session", True)
+                if not isinstance(attach, bool):
+                    raise _err(path, f"{where}.attach_to_session: must be a boolean")
                 jobs.append(
                     ProactiveJob(
                         name=jname,
                         schedule=schedule,
                         skill=skill,
                         args=dict(job_args),
-                        attach_to_session=bool(raw.get("attach_to_session", True)),
+                        attach_to_session=attach,
                         delivery=delivery,
                         delivery_target=raw.get("delivery_target"),
                         delivery_channel=raw.get("delivery_channel"),
@@ -382,7 +394,7 @@ def load_platform(root: Path) -> list[AgentSpec]:
         raise SpecError(f"no agents/ directory under {root}")
     specs = []
     for agent_yaml in sorted(agents_dir.glob("*/agent.yaml")):
-        loaded = load_spec(agent_yaml)
+        loaded = _parse_spec(agent_yaml)
         for job in loaded.jobs:
             skill_file = agent_yaml.parent / "profile" / "skills" / job.skill / "SKILL.md"
             if not skill_file.is_file():
@@ -428,4 +440,9 @@ def load_platform(root: Path) -> list[AgentSpec]:
     dupes = {n for n in names if names.count(n) > 1}
     if dupes:
         raise SpecError(f"duplicate agent names across agents/: {sorted(dupes)}")
+    for spec in specs:
+        if spec.source_path and spec.source_path.parent.name != spec.name:
+            raise _err(spec.source_path, f"metadata.name {spec.name!r} must match directory "
+                                         f"{spec.source_path.parent.name!r}")
+        _validate_active_jobs(spec)
     return specs

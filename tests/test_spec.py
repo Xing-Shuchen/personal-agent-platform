@@ -372,3 +372,48 @@ def test_local_job_delivery_overrides_reject_invalid_values(tmp_path, key, value
                       f"        {key}: {value}\n")
     with pytest.raises(SpecError, match=rf"test-agent: test-pulse: {key} must be a non-empty string"):
         load_platform(tmp_path)
+
+
+@pytest.mark.parametrize("value", ["'false'", '"true"', "null", "0", "1"])
+@pytest.mark.parametrize("field", ["enabled", "attach_to_session"])
+def test_proactive_flags_require_yaml_booleans(tmp_path, field, value):
+    if field == "enabled":
+        doc = VALID.replace("enabled: true", f"enabled: {value}")
+        location = r"spec\.proactive\.enabled"
+    else:
+        doc = VALID.replace("skill: test-skill", f"skill: test-skill\n            {field}: {value}")
+        location = r"desired_jobs\[0\]\.attach_to_session"
+    manifest = write_agent(tmp_path, "test-agent", doc)
+    with pytest.raises(SpecError, match=location + ": must be a boolean"):
+        load_spec(manifest)
+
+
+def test_missing_opencode_model_is_checked_after_deployment_override(tmp_path):
+    doc = VALID.replace("skill: test-skill", "skill: test-skill\n            runner: opencode")
+    path = write_agent(tmp_path, "test-agent", doc.replace("spec:\n", "spec:\n      enabled: false\n"))
+    assert not load_spec(path).enabled
+    assert load_platform(tmp_path)[0].jobs[0].model is None
+    cfg = tmp_path / "var/config/agents.yaml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("agents:\n  test-agent:\n    enabled: true\n")
+    with pytest.raises(SpecError, match="test-pulse.*required for runner"):
+        load_platform(tmp_path)
+    cfg.write_text(cfg.read_text() + "    jobs:\n      test-pulse:\n        model: sample/large\n")
+    assert load_platform(tmp_path)[0].jobs[0].model == "sample/large"
+    cfg.write_text(cfg.read_text().replace("sample/large", "unnamed"))
+    with pytest.raises(SpecError, match="<provider>/<model>"):
+        load_platform(tmp_path)
+
+
+def test_a_disabled_job_does_not_need_a_deployment_model(tmp_path):
+    doc = VALID.replace("skill: test-skill",
+                        "skill: test-skill\n            runner: opencode\n            enabled: false")
+    path = write_agent(tmp_path, "test-agent", doc)
+    assert not load_spec(path).jobs[0].enabled
+    assert not load_platform(tmp_path)[0].jobs[0].enabled
+
+
+def test_discovery_rejects_directory_mismatch_before_install_or_run(tmp_path):
+    write_agent(tmp_path, "renamed", VALID)
+    with pytest.raises(SpecError, match="metadata.name.*directory.*renamed"):
+        load_platform(tmp_path)
