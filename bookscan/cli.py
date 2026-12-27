@@ -124,7 +124,8 @@ def inspect(root: Path, manifest: Path | None) -> int:
                   for name in ("PP-OCRv5_mobile_det", "PP-OCRv5_mobile_rec")
                   for path in [Path.home() / ".paddlex" / "official_models" / name]],
               "suggested_manifest": [
-                  {"file": p["source_file"], "rotation": p["rotation"],
+                  {"file": p["source_file"], "source_page_index": p["source_page_index"],
+                   "rotation": p["rotation"],
                    "deskew_degrees": p["deskew_degrees"],
                    "valid_page_roi": p["valid_page_roi"]} for p in pages]}
     for book in report["epubs"]:

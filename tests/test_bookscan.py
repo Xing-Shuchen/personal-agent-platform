@@ -396,3 +396,65 @@ def test_review_shows_sourced_isbn_metadata(tmp_path: Path):
     }, ensure_ascii=False), encoding="utf-8")
     assert _isbn_metadata({"config": {"epub": str(epub)}})["authors"] == ["合成作者甲"]
     assert _isbn_metadata({"config": {"epub": str(tmp_path / "other.epub")}}) == {}
+
+
+def test_page_number_edges_respect_front_matter_sparse_scans_and_restarts():
+    from bookscan.cli import _empty_page_number
+
+    def sequence(samples):
+        pages = []
+        for index, value in samples:
+            number = _empty_page_number()
+            if value is not None:
+                number.update(status="observed", observed_value=value, resolved_value=value)
+            pages.append({"scan_index": index, "page_id": f"p{index}", "page_number": number, "issues": []})
+        interpolate(pages)
+        for page in pages:
+            info = page["page_number"]
+            if info["resolved_value"] is None:
+                assert info["status"] == "unknown" and not info["inference_evidence"]
+        return [page["page_number"]["resolved_value"] for page in pages]
+
+    assert sequence(enumerate([None, None, 1, 2])) == [None, None, 1, 2]
+    assert sequence([(0, None), (6, None), (9, 12), (11, 14), (14, None), (25, None)]) == [
+        None, 9, 12, 14, 17, None]
+    assert sequence(enumerate([10, 11, None, 1, 2, None])) == [10, 11, None, 1, 2, 3]
+    assert sequence(enumerate([10, None, 13])) == [10, None, 13]
+
+
+def test_tiff_frames_have_independent_sizes_orientation_and_manifest_rois(tmp_path, capsys):
+    import pytest
+    from PIL import Image, TiffImagePlugin
+    from bookscan.cli import inspect
+    from bookscan.inputs import source_image, working_image
+
+    path = tmp_path / "mixed.tiff"
+    with TiffImagePlugin.AppendingTiffWriter(path) as stream:
+        for size, orientation in (((32, 48), 1), ((48, 64), 6), ((25, 34), 3)):
+            Image.new("RGB", size, "white").save(stream, "TIFF", tiffinfo={274: orientation})
+            stream.newFrame()
+    pages = discover(tmp_path)
+    assert [p["exif_orientation"] for p in pages] == [1, 6, 3]
+    assert [p["source_size"] for p in pages] == [[32, 48], [64, 48], [25, 34]]
+    for page in pages:
+        source = source_image(page)
+        assert page["source_size"] == list(source.shape[:2][::-1])
+        assert working_image(source, page).shape == source.shape
+
+    inspect(tmp_path, None)
+    entries = json.loads(capsys.readouterr().out)["suggested_manifest"]
+    entries[1].update(rotation=90, valid_page_roi=[4, 6, 63, 40])
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(entries))
+    selected = discover(tmp_path, manifest)
+    assert [p["source_page_index"] for p in selected] == [0, 1, 2]
+    second = selected[1]
+    assert working_image(source_image(second), second).shape[:2] == (59, 34)
+    box = [30, 12, 58, 28]
+    assert bbox_to_source(bbox_from_source(box, second), second) == box
+    manifest.write_text(json.dumps([{"file": path.name, "valid_page_roi": [0, 0, 32, 48]}]))
+    with pytest.raises(ValueError, match="frame 2"):
+        discover(tmp_path, manifest)
+    manifest.write_text(json.dumps([{"file": path.name, "source_page_index": 3}]))
+    with pytest.raises(ValueError, match="source_page_index"):
+        discover(tmp_path, manifest)

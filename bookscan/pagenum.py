@@ -52,13 +52,14 @@ def detect_page_number(working, detections: list[dict], ocr, page: dict,
 
 def interpolate(pages: list[dict]) -> None:
     observed = [(i, p["page_number"]["observed_value"]) for i, p in enumerate(pages)
-                if p["page_number"]["status"] == "observed"]
+                if p["page_number"]["status"] == "observed"
+                and p["page_number"]["observed_value"] > 0]
     segment = 0
     expectations: dict[int, tuple] = {}
     for (left_index, left_value), (right_index, right_value) in zip(
             observed, observed[1:]):
         scan_gap = pages[right_index]["scan_index"] - pages[left_index]["scan_index"]
-        if right_value - left_value != scan_gap:
+        if scan_gap <= 0 or right_value - left_value != scan_gap:
             pages[right_index]["issues"].append("sequence_conflict")
             segment += 1
             continue
@@ -77,15 +78,17 @@ def interpolate(pages: list[dict]) -> None:
         # checked against the sequence without guessing past the evidence.
         if left_index == observed[0][0]:
             for index in range(max(0, left_index - 3), left_index):
-                value = left_value + pages[index]["scan_index"] - pages[left_index]["scan_index"]
-                expectations.setdefault(index, (value, segment_id, evidence))
+                distance = pages[left_index]["scan_index"] - pages[index]["scan_index"]
+                if 0 < distance <= 3:
+                    expectations.setdefault(index, (left_value - distance, segment_id, evidence))
         if right_index == observed[-1][0]:
             for index in range(right_index + 1, min(len(pages), right_index + 4)):
-                value = left_value + pages[index]["scan_index"] - pages[left_index]["scan_index"]
-                expectations.setdefault(index, (value, segment_id, evidence))
+                distance = pages[index]["scan_index"] - pages[right_index]["scan_index"]
+                if 0 < distance <= 3:
+                    expectations.setdefault(index, (right_value + distance, segment_id, evidence))
     for index, (value, segment_id, evidence) in expectations.items():
         info = pages[index]["page_number"]
-        if info["status"] == "observed":
+        if value <= 0 or info["status"] == "observed" or pages[index].get("processing_status") == "failed":
             continue
         if info["status"] == "conflict":
             # A running head and a body digit can share a corner region; trust

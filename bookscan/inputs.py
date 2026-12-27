@@ -26,6 +26,33 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _frame_metadata(source: Path, selected: int | None):
+    """Read the raster dimensions Pillow will expose for each individual frame."""
+    try:
+        image = Image.open(source)
+    except Exception as exc:
+        yield selected, None, None, f"{type(exc).__name__}: {exc}"
+        return
+    with image:
+        try:
+            count = getattr(image, "n_frames", 1)
+        except Exception as exc:
+            yield selected, None, None, f"{type(exc).__name__}: {exc}"
+            return
+        if selected is not None and (type(selected) is not int or not 0 <= selected < count):
+            raise ValueError(f"invalid source_page_index: {source}: {selected}")
+        for index in range(count) if selected is None else (selected,):
+            frame = index if count > 1 else None
+            try:
+                image.seek(index)
+                size = list(image.size)
+                orientation = image.getexif().get(274)
+            except Exception as exc:
+                yield frame, None, None, f"{type(exc).__name__}: {exc}"
+            else:
+                yield frame, size, orientation, None
+
+
 def discover(root: Path, manifest: Path | None = None) -> list[dict]:
     root = root.resolve()
     if manifest:
@@ -39,7 +66,8 @@ def discover(root: Path, manifest: Path | None = None) -> list[dict]:
             (p for p in root.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES),
             key=natural_key)]
     pages = []
-    for scan_index, entry in enumerate(entries):
+    hashes = {}
+    for entry in entries:
         source = (root / entry["file"]).resolve()
         if not source.is_relative_to(root.resolve()):
             raise ValueError(f"input escapes root: {source}")
@@ -47,16 +75,9 @@ def discover(root: Path, manifest: Path | None = None) -> list[dict]:
             raise FileNotFoundError(source)
         if source.suffix.lower() not in IMAGE_SUFFIXES:
             raise ValueError(f"unsupported input: {source}")
-        input_error = None
-        try:
-            with Image.open(source) as image:
-                frames = getattr(image, "n_frames", 1)
-                size = list(image.size)
-                exif_orientation = image.getexif().get(274)
-        except Exception as exc:
-            frames, size, exif_orientation = 1, None, None
-            input_error = f"{type(exc).__name__}: {exc}"
-        file_hash = sha256(source)
+        if source not in hashes:
+            hashes[source] = sha256(source)
+        file_hash = hashes[source]
         auto_rotation = entry.get("rotation") is None
         rotation = int(entry.get("rotation", 0)) if not auto_rotation else 0
         if rotation not in {0, 90, 180, 270}:
@@ -65,17 +86,18 @@ def discover(root: Path, manifest: Path | None = None) -> list[dict]:
         if not -8 <= deskew <= 8:
             raise ValueError(f"deskew_degrees must be within ±8: {source}")
         auto_roi = entry.get("valid_page_roi") is None
-        roi = entry.get("valid_page_roi") or ([0, 0, *size] if size else None)
-        if size and (len(roi) != 4 or not all(isinstance(x, int) for x in roi)
-                     or not (0 <= roi[0] < roi[2] <= size[0]
-                                 and 0 <= roi[1] < roi[3] <= size[1])):
-            raise ValueError(f"invalid valid_page_roi: {source}: {roi}")
-        for frame in range(frames):
+        metadata = _frame_metadata(source, entry.get("source_page_index"))
+        for frame, size, exif_orientation, input_error in metadata:
+            roi = ([0, 0, *size] if size else None) if auto_roi else entry["valid_page_roi"]
+            if size and (not isinstance(roi, list) or len(roi) != 4 or
+                         not all(type(x) is int for x in roi) or
+                         not (0 <= roi[0] < roi[2] <= size[0] and 0 <= roi[1] < roi[3] <= size[1])):
+                raise ValueError(f"invalid valid_page_roi: {source}, frame {frame}: {roi}")
             index = len(pages)
             pages.append({
                 "schema_version": "0.1", "page_id": f"page-{index:03d}-{file_hash[:10]}",
                 "source_file": str(source.relative_to(root)),
-                "source_path": str(source), "source_page_index": frame if frames > 1 else None,
+                "source_path": str(source), "source_page_index": frame,
                 "source_sha256": file_hash, "scan_index": index,
                 "source_size": size, "exif_orientation": exif_orientation,
                 "input_error": input_error,
