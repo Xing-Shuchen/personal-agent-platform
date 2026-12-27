@@ -23,3 +23,9 @@ def test_privacy_scan_covers_office_sources_too():
     assert not any("node_modules" in path.parts for path in scanned)
     # The tracked manifests must not carry author model routes.
     assert check([Path("agents/world-historian/agent.yaml")]) == []
+
+
+def test_tracked_sources_pass_the_release_gate_including_design_docs():
+    scanned = scan_files()
+    assert Path("docs/WORLD_HISTORIAN_THEME_SPEC_v1.1.md") in scanned
+    assert check(scanned) == []

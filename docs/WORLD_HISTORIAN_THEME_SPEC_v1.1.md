@@ -3,7 +3,7 @@
 - **状态**：Draft v1.1（2026-12-20 用户部分拍板：命名「脉络」/`theme` 定案；vault 目录定为 `2Area/42 社会观察脉络`，与 41 并列；首个试点选题已点名，见 9.2；其余决策点待拍板）
 - **起草日期**：2026-12-20
 - **目标系统**：Chronicle（PAP / `world-historian`）
-- **关联简报**：`/home/xingzeng/.openclaw/workspace-feishu4/specs/theme-column-brief.md`
+- 关联简报位于对应工作区的 `specs/theme-column-brief.md`。
 - **事实标注约定**：本文严格区分 **[现有事实]**（经只读勘查核实的代码/文档状态，附路径）、**[设计提案]**（本规格建议的新增或扩展方案）与 **[待核实/猜测]**（未读文件但在实施前需确认的细节）。
 
 ---
@@ -472,10 +472,10 @@ CREATE INDEX idx_theme_revisits_theme ON theme_revisits(theme_id, created_at);
 
 ### 6.1 Vault 目录布局与工作台笔记结构草案
 
-**[现有事实]** Chronicle 当前将 Thread 笔记投影至 `/home/xingzeng/文档/Obsidian/Second_Brain/2Area/41 新闻及事件/`，下辖 `原文素材/`（存放 `quotes` 投影）与 `closed_threads/`（存放已关闭线程）。
+**[现有事实]** Chronicle 当前将 Thread 笔记投影至 `$PAP_VAULT/2Area/41 新闻及事件/`，下辖 `原文素材/`（存放 `quotes` 投影）与 `closed_threads/`（存放已关闭线程）。
 
 **[用户拍板 2026-12-20]** 不在 41 目录下新增子树，而是在 `2Area/` 下新建与「41 新闻及事件」**并列**的独立目录 **`42 社会观察脉络`**，作为脉络层的专属区域；一手素材原文仍复用 41 下的既有通道，跨目录双链互通：
-- `/home/xingzeng/文档/Obsidian/Second_Brain/2Area/42 社会观察脉络/<title>.md`：`seed` / `active` / `dormant` / `published` 态的脉络主工作台笔记（文件名用人类可读中文标题，重命名通过 `theme_id` 追踪）；
+- `$PAP_VAULT/2Area/42 社会观察脉络/<title>.md`：`seed` / `active` / `dormant` / `published` 态的脉络主工作台笔记（文件名用人类可读中文标题，重命名通过 `theme_id` 追踪）；
 - `42 社会观察脉络/长文成稿/<YYYY-MM>-<title>.md`：结题成文（`published`）产出的报告文学/深度评论定稿（回填 `themes.manuscript_path`）；
 - `42 社会观察脉络/归档/<title>.md`：`archived` / `falsified` 态封存笔记；
 - `41 新闻及事件/原文素材/<slug>.md`：**完全复用既有目录**承载所有一手访谈、交谈、剪藏的 `quotes` 逐字/详实原文（Obsidian 双链按文件名解析，跨目录引用无障碍）。
@@ -610,7 +610,7 @@ manuscript: ""
 ### 8.2 各阶段交付物与硬性验收标准
 
 #### Phase 0：纯手工试点（Zero-Runtime Pilot）
-- **实施动作**：由用户钦定 **1–2 个** 当前最关心的长周期脉络，在 `/home/xingzeng/文档/Obsidian/Second_Brain/2Area/42 社会观察脉络/` 下按第 6.1 节模板建好 Markdown 工作台；日常偶遇的剪藏与面谈先照常通过现有 `cli.py store-bundle` 写入 `sources` + `quotes`（生成 `原文素材/`）与 `relations`，再由 Agent 更新工作台双链（改动 Vault 后按 `obsidian-remotely-save-sync` SOP 同步核验）。
+- **实施动作**：由用户钦定 **1–2 个** 当前最关心的长周期脉络，在 `$PAP_VAULT/2Area/42 社会观察脉络/` 下按第 6.1 节模板建好 Markdown 工作台；日常偶遇的剪藏与面谈先照常通过现有 `cli.py store-bundle` 写入 `sources` + `quotes`（生成 `原文素材/`）与 `relations`，再由 Agent 更新工作台双链（改动 Vault 后按 `obsidian-remotely-save-sync` SOP 同步核验）。
 - **Phase 0 已知缺口（2026-12-20 首试点实测）**：不挂线程的 quote 不会触发渲染器（`touched_threads` 为空 → `skipped`），`原文素材/<slug>.md` 不产出。处置：主会话用 pap venv python 从库中 `quote_text` 零转写、按 `obsidian.py` 同款模板与 `_write_if_changed` 手工投影（thread_id/event_id 暂空，后续挂线后渲染器接管）；Phase 1 的 theme 渲染必须覆盖无事件挂载的 orphan quotes，并把「手工投影文件与渲染器输出逐字节一致」列入验收。
 - **验收标准（进入 Phase 1 的前置门禁）**：
   1. 至少 1 个试点脉络成功串联起 **≥2 条表面不相关的既有 Thread（含至少 1 条 `closed` 线或 1 份非新闻一手 `quote`）**，且动因假设非泛话题标签；
