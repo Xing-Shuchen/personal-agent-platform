@@ -417,3 +417,16 @@ def test_discovery_rejects_directory_mismatch_before_install_or_run(tmp_path):
     write_agent(tmp_path, "renamed", VALID)
     with pytest.raises(SpecError, match="metadata.name.*directory.*renamed"):
         load_platform(tmp_path)
+
+
+@pytest.mark.parametrize(("directive", "diagnostic"), [
+    ("attach_to_session: true", "attach_to_session: true is unsupported"),
+    ("delivery: origin", "delivery: unsupported 'origin'"),
+])
+def test_unsupported_session_and_destination_are_diagnosed(tmp_path, directive, diagnostic):
+    body = VALID.replace("skill: test-skill", f"skill: test-skill\n            {directive}")
+    path = write_agent(tmp_path, "test-agent", body)
+    with pytest.raises(SpecError, match=diagnostic):
+        load_platform(tmp_path)
+    path.write_text(path.read_text().replace(directive, "attach_to_session: false"))
+    assert load_spec(path).jobs[0].attach_to_session is False

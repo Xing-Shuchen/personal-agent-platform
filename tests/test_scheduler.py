@@ -8,6 +8,7 @@ import pytest
 
 from pap.run import RunResult
 from pap.scheduler import GATEWAY_RETRY_MAX_ATTEMPTS, _deliver, tick
+from pap.spec import ProactiveJob
 from paplog import observe
 
 CST = timezone(timedelta(hours=8))
@@ -357,7 +358,7 @@ def test_delivery_uses_openclaw_gateway(monkeypatch):
         run_id="run_test", agent_id="sample", skill="sample-skill", status="success",
         returncode=0, response="hello", error="", started_at="", completed_at="", usage={},
     )
-    job = type("Job", (), {"delivery": "user-home"})()
+    job = ProactiveJob("sample-job", "every 4h", "sample-skill", delivery="user-home")
     calls = []
 
     def sender(command, **kwargs):
@@ -387,7 +388,7 @@ def test_delivery_suppresses_leaked_tool_echo():
         ),
         error="", started_at="", completed_at="", usage={},
     )
-    job = type("Job", (), {"delivery": "user-home"})()
+    job = ProactiveJob("sample-job", "every 4h", "sample-skill", delivery="user-home")
 
     def sender(*args, **kwargs):
         raise AssertionError("leaked output must not be sent")
@@ -405,7 +406,7 @@ def test_delivery_suppresses_openclaw_missing_final_summary_fallback():
         ),
         error="", started_at="", completed_at="", usage={},
     )
-    job = type("Job", (), {"delivery": "user-home"})()
+    job = ProactiveJob("sample-job", "every 4h", "sample-skill", delivery="user-home")
 
     def sender(*args, **kwargs):
         raise AssertionError("OpenClaw fallback text must not be sent")
@@ -420,7 +421,7 @@ def test_delivery_suppresses_no_reply_with_model_prose():
         response="NO_REPLY\n扫描窗口：无值得打断的开发项。",
         error="", started_at="", completed_at="", usage={},
     )
-    job = type("Job", (), {"delivery": "user-home"})()
+    job = ProactiveJob("sample-job", "every 4h", "sample-skill", delivery="user-home")
 
     def sender(*args, **kwargs):
         raise AssertionError("NO_REPLY with prose must not be sent")
@@ -434,7 +435,7 @@ def test_delivery_sends_normal_chinese_brief():
         returncode=0, response="今日增量：git 提交 3 条；重构出 9 个事件；commit abc123",
         error="", started_at="", completed_at="", usage={},
     )
-    job = type("Job", (), {"delivery": "user-home"})()
+    job = ProactiveJob("sample-job", "every 4h", "sample-skill", delivery="user-home")
     calls = []
 
     def sender(command, **kwargs):
@@ -703,3 +704,40 @@ def test_separate_political_route(tmp_path, monkeypatch, general, political):
     if political:
         expected.append(("special", "observer", "private", political))
     assert sent == expected
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_invocation_and_delivery_share_job_route(tmp_path, monkeypatch, local):
+    from pap.routing import resolve_route
+    from pap.spec import load_platform
+    from pap.usage import session_key
+
+    make_platform(tmp_path, delivery="local" if local else "user-home")
+    monkeypatch.setattr("pap.scheduler.JITTER_MAX_MINUTES", 0)
+    monkeypatch.setenv("PAP_OPENCLAW_DELIVERY_TARGET", "env-target")
+    config = tmp_path / "var/config/agents.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("agents:\n  sample:\n    enabled: true\n    jobs:\n"
+                      "      sample-job:\n        delivery_channel: job-channel\n")
+    route = resolve_route(load_platform(tmp_path)[0].jobs[0], target="explicit-target")
+    calls = []
+
+    def record(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, "brief", "")
+
+    result, = tick(tmp_path, now=datetime(2026, 8, 31, 7, 0, tzinfo=CST),
+                   delivery_target="explicit-target", command_runner=record, sender=record)
+    invocation = calls[0]
+    assert invocation[invocation.index("--session-key") + 1] == session_key("sample", result.run.run_id)
+    assert "--target" not in invocation and "--deliver" not in invocation
+    if local:
+        assert route.status == result.delivery == "local"
+        assert all(value is None for value in route.envelope().values())
+        assert len(calls) == 1 and "--channel" not in invocation
+    else:
+        assert route.status == "configured" and result.delivery == "sent"
+        assert route.channel == "job-channel" and route.target == "explicit-target"
+        assert invocation[invocation.index("--channel") + 1] == route.channel
+        for key, value in route.envelope().items():
+            assert calls[1][calls[1].index("--" + key) + 1] == value

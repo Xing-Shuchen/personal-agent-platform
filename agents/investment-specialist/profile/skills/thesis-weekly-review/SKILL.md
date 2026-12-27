@@ -5,7 +5,7 @@ description: 周度在途逻辑卡核验。调用 audit-theses 扫描全部 ACTI
 
 # Thesis Weekly Review — 周度证伪状态机流转
 
-每周日 20:00（Asia/Shanghai）由 `pap tick` 触发（`attach_to_session: true`），
+每周日 20:00（Asia/Shanghai）由 `pap tick` 触发（`attach_to_session: false`），
 对所有在途投资逻辑卡做一轮"法庭式"核验。**本技能只核验证据，不重写论点。**
 
 ## 流程

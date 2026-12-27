@@ -22,7 +22,7 @@ spec:
         deliver_at: "08:10"
         skill: compiler-hpc-brief
         args: {}
-        attach_to_session: true
+        attach_to_session: false
         delivery: user-home
   state:
     private:

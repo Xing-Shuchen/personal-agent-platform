@@ -95,21 +95,21 @@ spec:
         schedule: "0 7 * * *"
         skill: news-morning-brief
         args: {}
-        attach_to_session: true
+        attach_to_session: false
         delivery: user-home
         deliver_at: "08:00"
       - name: world-daily-report
         schedule: "0 0 * * *"
         skill: news-daily-stats
         args: {}
-        attach_to_session: true
+        attach_to_session: false
         delivery: user-home
       - name: world-weekly-report
         schedule: "0 22 * * 0"
         skill: news-synthesize
         args:
           mode: weekly
-        attach_to_session: true
+        attach_to_session: false
         delivery: user-home
       - name: weibo-archive-daily
         schedule: "0 6 * * *"

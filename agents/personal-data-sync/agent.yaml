@@ -79,7 +79,7 @@ spec:
         skill: pds-chief-of-staff
         args:
           mode: weekly_review
-        attach_to_session: true
+        attach_to_session: false
         delivery: user-home
         enabled: false
   state:

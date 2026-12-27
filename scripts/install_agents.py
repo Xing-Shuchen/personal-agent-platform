@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from pap.routing import resolve_route  # noqa: E402
 from pap.spec import AgentSpec, load_platform  # noqa: E402
 
 def _real_home() -> str:
@@ -48,13 +49,16 @@ def plan_jobs(spec: AgentSpec) -> list[dict]:
     """Describe platform-owned jobs; the installer never creates cron jobs."""
     plan = []
     for job in spec.jobs:
+        route = resolve_route(job)
         plan.append({
             "name": job.name,
             "schedule": job.schedule,
             "skill": job.skill,
             "args": job.args,
             "attach_to_session": job.attach_to_session,
-            "delivery": job.delivery,
+            "delivery": route.delivery,
+            "session": route.session,
+            "route": route.status,
         })
     return plan
 
@@ -84,7 +88,8 @@ def cmd_list(specs: list[AgentSpec], root: Path, openclaw_home: Path) -> int:
             print("  no platform jobs (proactive disabled)")
         for job in plan_jobs(spec):
             print(f"  platform job {job['name']}: '{job['schedule']}' skill={job['skill']} "
-                  f"delivery={job['delivery']} args={json.dumps(job['args'], ensure_ascii=False)}")
+                  f"delivery={job['delivery']} session={job['session']} route={job['route']} "
+                  f"args={json.dumps(job['args'], ensure_ascii=False)}")
         if not spec.enabled:
             print("  skill install skipped until enabled in var/config/agents.yaml")
             continue

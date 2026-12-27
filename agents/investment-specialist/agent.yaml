@@ -79,7 +79,7 @@ spec:
         timezone: Asia/Shanghai
         skill: thesis-weekly-review
         args: {}
-        attach_to_session: true
+        attach_to_session: false
         delivery: user-home
         enabled: false
 

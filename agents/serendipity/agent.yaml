@@ -20,7 +20,7 @@ spec:
         schedule: "15 2,5,8,11,14,17,20,23 * * *"
         skill: proactive-serendipity
         runtime: cognition
-        attach_to_session: true
+        attach_to_session: false
         delivery: user-home
   state:
     private:

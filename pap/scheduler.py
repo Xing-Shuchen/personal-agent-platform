@@ -21,6 +21,7 @@ from .delivery import (
     DELIVERY_RETRY_DELAY, MAX_DELIVERY_ATTEMPTS, DeliveryQueue, DeliveryResult,
     delivery_summary, merge_deliveries, message_id as delivery_id,
 )
+from .routing import JobRoute, resolve_route
 from .run import RunResult, invoke, is_retryable, job_invocation, normalize_terminal_response
 from .schedule import matches_schedule
 from .spec import AgentSpec, ProactiveJob, load_platform, parse_deliver_at
@@ -430,8 +431,6 @@ def _send_message(
 ) -> str:
     """Send one already-approved user-facing message through OpenClaw."""
     command_runner = sender or subprocess.run
-    channel = channel or os.environ.get("PAP_OPENCLAW_CHANNEL", "")
-    account = account or os.environ.get("PAP_OPENCLAW_ACCOUNT", "")
     if not target or not channel or not account:
         return "unconfigured"
     openclaw_bin = os.environ.get("PAP_OPENCLAW_BIN", "openclaw")
@@ -486,14 +485,14 @@ def _deliver(
     """Deliver user-facing run output through the OpenClaw Gateway CLI."""
     # Defense in depth for callers or older records that bypassed invoke().
     response, _ = normalize_terminal_response(result.response)
-    disposition = _disposition(result, job, response)
+    route = resolve_route(job, target=target, channel=channel, account=account)
+    disposition = _disposition(result, route, response)
     if disposition:
         return disposition
-    return _send_message(response, run_id=result.run_id, target=target,
-                         channel=channel, account=account, sender=sender)
+    return _send_message(response, run_id=result.run_id, sender=sender, **route.envelope())
 
 
-def _disposition(result: RunResult, job: ProactiveJob, response: str) -> str | None:
+def _disposition(result: RunResult, route: JobRoute, response: str) -> str | None:
     if result.status != "success":
         return "not-attempted"
     if not response or _intentional_silence(response):
@@ -502,7 +501,7 @@ def _disposition(result: RunResult, job: ProactiveJob, response: str) -> str | N
         return "silence-suppressed"
     if _looks_like_leaked_output(response):
         return "leaked-suppressed"
-    if job.delivery == "local":
+    if not route.outbound:
         return "local"
     return None
 
@@ -604,9 +603,7 @@ def _drain_deferred_deliveries(
                             results.append(_audit_delivery(run_log, stale, configured=True))
                         continue
                 attempt = queue.claim(
-                    item["message_id"], claim_time, target=target,
-                    channel=os.environ.get("PAP_OPENCLAW_CHANNEL"),
-                    account=os.environ.get("PAP_OPENCLAW_ACCOUNT"),
+                    item["message_id"], claim_time, **resolve_route(target=target).envelope(),
                 )
             except Exception as exc:
                 results.append(_queue_error(exc, item))
@@ -673,9 +670,6 @@ def _submit_branch(
     defer_until: datetime | None = None,
 ) -> DeliveryResult:
     queue = DeliveryQueue(path)
-    if defer_until is None:
-        channel = channel or os.environ.get("PAP_OPENCLAW_CHANNEL")
-        account = account or os.environ.get("PAP_OPENCLAW_ACCOUNT")
     try:
         item, claimed = queue.enqueue(
             run_id=run_id, job_key=job_key, branch=branch, response=response,
@@ -731,13 +725,13 @@ def _dispatch_due_job(
         _append_audit(run_log, {"event": "run.delivery", "run_id": result.run_id,
                                "delivery": "claim-lost", "claim_id": due.claim_id})
         return TickResult(due.key, due.slot.isoformat(timespec="minutes"), result, "claim-lost")
-    target = due.job.delivery_target or target
+    primary_route = resolve_route(due.job, target=target)
     if result.status == "not_ready" and due.job.notify:
         outcomes = (_notify(due, result, state_path=state_path, path=delivery_queue_path,
                             now=now or _now(), sender=sender),)
     else:
         result, outcomes = _route_output(
-            due, result, path=delivery_queue_path, target=target, now=now or _now(), sender=sender,
+            due, result, path=delivery_queue_path, primary_route=primary_route, now=now or _now(), sender=sender,
         )
     for outcome in outcomes:
         _confirm_feedback(root, outcome)
@@ -745,7 +739,7 @@ def _dispatch_due_job(
     delivery = delivery_summary(branches)
     audit_error = _append_audit(run_log, {
         "event": "run.delivery", "run_id": result.run_id, "delivery": delivery,
-        "deliveries": branches, "delivery_target_configured": bool(target), "claim_id": due.claim_id,
+        "deliveries": branches, "delivery_target_configured": bool(primary_route.target), "claim_id": due.claim_id,
         "message_ids": {r.branch: r.message_id for r in outcomes if r.message_id},
         "delivery_errors": {r.branch: r.error for r in outcomes if r.error},
     })
@@ -763,7 +757,7 @@ def _dispatch_due_job(
 
 
 def _route_output(
-    due: DueJob, result: RunResult, *, path: Path, target: str | None, now: datetime,
+    due: DueJob, result: RunResult, *, path: Path, primary_route: JobRoute, now: datetime,
     sender: Callable[..., subprocess.CompletedProcess[str]] | None,
 ) -> tuple[RunResult, tuple[DeliveryResult, ...]]:
     response, _ = normalize_terminal_response(result.response)
@@ -773,7 +767,7 @@ def _route_output(
     # the final section, never specify an account or recipient.
     political = None
     route = due.job.politics_route
-    if route and result.status == "success" and due.job.delivery != "local":
+    if route and result.status == "success" and primary_route.outbound:
         parts = re.split(r"(?m)^\s*\[\[POLITICS\]\]\s*$", response)
         if len(parts) > 1:
             general, politics = parts[0].strip(), parts[1].strip()
@@ -789,15 +783,15 @@ def _route_output(
                 )
             response = general
             result = replace(result, response=general)
-    disposition = _disposition(result, due.job, response)
+    disposition = _disposition(result, primary_route, response)
     if disposition:
         primary = DeliveryResult(disposition, run_id=result.run_id, job_key=due.key, branch="general")
     else:
+        deferred = deadline if deadline and completed_at < deadline else None
         primary = _submit_branch(
             path, run_id=result.run_id, job_key=due.key, branch="general", response=response,
-            defer_until=deadline if deadline and completed_at < deadline else None,
-            now=now, target=target, channel=due.job.delivery_channel or None,
-            account=due.job.delivery_account or None, sender=sender,
+            defer_until=deferred, now=now, sender=sender,
+            **primary_route.envelope(deferred=deferred is not None),
         )
     return result, (primary, political) if political else (primary,)
 
@@ -874,7 +868,7 @@ def tick(
     state_path = Path(state_path or root / DEFAULT_SCHEDULER_STATE)
     delivery_queue_path = root / DEFAULT_DELIVERY_QUEUE
     run_log = Path(run_log or root / "var/state/runs.jsonl")
-    target = delivery_target or os.environ.get("PAP_OPENCLAW_DELIVERY_TARGET")
+    target = resolve_route(target=delivery_target).target
     jobs = due_jobs(root, now=now, state_path=state_path, reserve=not dry_run)
     if dry_run:
         preview = TickBatch()

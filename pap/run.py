@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .delivery import delivery_summary, merge_deliveries
+from .routing import resolve_route
 from .spec import AgentSpec, ProactiveJob
 from .state import append_jsonl, read_jsonl
 from .usage import probe_model_usage, session_failure, session_key, trajectory_tools
@@ -447,7 +448,8 @@ def invoke(
     terminal_probe: Callable[[str, str], str | None] | None = None,
 ) -> RunResult:
     """Invoke one installed-in-repo profile skill through its declared runner."""
-    channel = os.environ.get("PAP_OPENCLAW_CHANNEL", "").strip()
+    route = resolve_route(job)
+    channel = route.channel
     root = Path(root).resolve()
     profile_dir = root / "agents" / spec.name / "profile"
     skill_file = profile_dir / "skills" / skill / "SKILL.md"
@@ -714,7 +716,7 @@ def invoke(
                 os.environ.get("PAP_OPENCLAW_BIN", "openclaw"),
                 "agent",
                 "--agent", spec.name,
-                "--session-key", session_key(spec.name, run_id),
+                "--session-key", route.session_key(spec.name, run_id),
                 "--message-file", tmp_path,
                 "--thinking", os.environ.get("PAP_OPENCLAW_THINKING", "low"),
                 "--timeout", str(timeout),
@@ -813,7 +815,7 @@ def invoke(
             fallback_invocation = [
                 os.environ.get("PAP_OPENCLAW_BIN", "openclaw"), "agent",
                 "--agent", spec.name,
-                "--session-key", session_key(spec.name, run_id),
+                "--session-key", route.session_key(spec.name, run_id),
                 "--message-file", tmp_path,
                 "--thinking", os.environ.get("PAP_OPENCLAW_THINKING", "low"),
                 "--timeout", str(timeout),

@@ -14,8 +14,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from pap.routing import resolve_route
 from pap.schedule import _expand_field
-from pap.spec import SpecError, load_platform, load_spec, yaml
+from pap.spec import SpecError, load_platform, load_spec
 
 
 WEEKDAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
@@ -65,24 +66,6 @@ def describe_schedule(schedule: str) -> tuple[str, str]:
     return recurrence, times
 
 
-def delivery_defaults(root: Path) -> tuple[str, str]:
-    """Read optional local defaults using PAP's existing YAML parser."""
-    delivery = {}
-    try:
-        config = yaml.safe_load((root / "var/config/agents.yaml").read_text(encoding="utf-8"))
-        if isinstance(config, dict) and isinstance(config.get("delivery"), dict):
-            delivery = config["delivery"]
-    except (OSError, ValueError, yaml.YAMLError):
-        pass
-
-    def value(key: str, fallback: str) -> str:
-        local = delivery.get(key)
-        return local.strip() if isinstance(local, str) and local.strip() else fallback
-
-    return (value("channel", os.environ.get("PAP_OPENCLAW_CHANNEL") or "feishu"),
-            value("account", os.environ.get("PAP_OPENCLAW_ACCOUNT") or ""))
-
-
 def feishu_app_names() -> dict[str, str]:
     """Return route account names; unavailable or malformed config is optional."""
     try:
@@ -119,7 +102,6 @@ def build_html(root: Path) -> str:
         if str(root / "var/config/agents.yaml") not in str(exc):
             raise
         specs = [load_spec(path) for path in sorted((root / "agents").glob("*/agent.yaml"))]
-    default_channel, default_account = delivery_defaults(root)
     app_names = feishu_app_names()
     rows = []
     agent_names = []
@@ -131,16 +113,22 @@ def build_html(root: Path) -> str:
             recurrence, times = describe_schedule(job.schedule)
             active = spec.enabled and job.enabled
             status = "Enabled" if active else "Disabled"
-            destination = "Message" if job.delivery == "user-home" else "Local"
-            channel = job.delivery_channel or default_channel
-            account = job.delivery_account or default_account
-            app_name = app_names.get(account, account) if channel == "feishu" else account
-            channel_name = "飞书" if channel == "feishu" else channel
-            delivery_text = "本地（不投送）" if job.delivery == "local" else f"{channel_name} · {app_name}"
-            delivery_cell = (escape(delivery_text) if job.delivery == "local" else
-                             f'{escape(channel_name)} · <small>{escape(app_name)}</small>')
+            route = resolve_route(job)
+            if route.outbound:
+                destination = "Message" if route.status == "configured" else "Unconfigured"
+                channel = route.channel or "未配置渠道"
+                account = route.account or "未配置账号"
+                app_name = app_names.get(account, account) if channel == "feishu" else account
+                channel_name = "飞书" if channel == "feishu" else channel
+                delivery_text = f"{channel_name} · {app_name}"
+                delivery_cell = f'{escape(channel_name)} · <small>{escape(app_name)}</small>'
+            else:
+                destination = "Local"
+                delivery_cell = delivery_text = "本地（不投送）"
             zone = job.timezone or ("Asia/Shanghai" if "tz Asia/Shanghai" in job.schedule else "Host local time")
-            delivery_note = f"deliver {job.deliver_at}" if job.deliver_at else ""
+            delivery_note = f"session={route.session}"
+            if job.deliver_at and route.outbound:
+                delivery_note += f" · deliver {job.deliver_at}"
             search = " ".join((spec.name, job.name, job.skill, recurrence, times, status, destination, delivery_note, delivery_text)).lower()
             rows.append(
                 f'<tr data-agent="{escape(spec.name)}" data-status="{status.lower()}" data-search="{escape(search, quote=True)}">'

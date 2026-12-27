@@ -26,7 +26,7 @@ class ProactiveJob:
     schedule: str
     skill: str
     args: dict[str, Any] = field(default_factory=dict)
-    attach_to_session: bool = True
+    attach_to_session: bool = False
     delivery: str = "user-home"
     delivery_target: str | None = None
     delivery_channel: str | None = None
@@ -220,8 +220,8 @@ def _parse_spec(path: Path) -> AgentSpec:
                 ):
                     raise _err(path, f"{where}.requires_env: must be a list of environment variable names")
                 delivery = raw.get("delivery", "user-home")
-                if delivery not in ("user-home", "origin", "local"):
-                    raise _err(path, f"{where}.delivery: unknown delivery {delivery!r}")
+                if delivery not in ("user-home", "local"):
+                    raise _err(path, f"{where}.delivery: unsupported {delivery!r}, use 'user-home' or 'local'")
                 for key in ("delivery_target", "delivery_channel", "delivery_account"):
                     if key in raw and (not isinstance(raw[key], str) or not raw[key].strip()):
                         raise _err(path, f"{where}.{key}: must be a non-empty string")
@@ -278,9 +278,11 @@ def _parse_spec(path: Path) -> AgentSpec:
                     raise _err(path, f"{where}.command: can only be set with runner 'command'")
                 if job_runner == "opencode" and job_model is not None and not _is_provider_model(job_model):
                     raise _err(path, f"{where}.model: must be '<provider>/<model>' for runner 'opencode'")
-                attach = raw.get("attach_to_session", True)
+                attach = raw.get("attach_to_session", False)
                 if not isinstance(attach, bool):
                     raise _err(path, f"{where}.attach_to_session: must be a boolean")
+                if attach:
+                    raise _err(path, f"{where}.attach_to_session: true is unsupported, use false for isolated runs")
                 jobs.append(
                     ProactiveJob(
                         name=jname,

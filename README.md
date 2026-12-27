@@ -56,6 +56,10 @@ All runtime state and local activation settings belong under ignored `var/`. `.e
 
 Set per-job `delivery_target`, `delivery_channel`, and `delivery_account` in ignored `var/config/agents.yaml` under `agents.<agent>.jobs.<job-name>` for deployment-local routing. Each is an optional non-empty string overriding its global delivery default for immediate and deferred delivery. Tracked manifests must not carry account IDs.
 
+OpenClaw uses one isolated session per run, including a retry of that run. Omit `attach_to_session` or set it to `false`. Scheduled jobs have no originating conversation, so validation rejects `attach_to_session: true` and `delivery: origin`. Use `delivery: local` to keep normal output local or `user-home` for scheduled delivery. A separate `notify` route only handles readiness reminders. Manual invocations print their results locally.
+
+`pap jobs`, the installer and the task page show the scheduled route without the recipient. Job overrides take precedence over `pap tick --delivery-target` and the environment. Deferred messages keep their target and explicit overrides, and resolve missing channel/account defaults when claimed. The task page now follows these settings and ignores the former display-only top-level `delivery` block.
+
 The World Historian database defaults to `var/world-historian/chronicle.sqlite`. The disabled snapshot job creates a local SQLite backup; it does not push to a remote destination. The Obsidian dashboard in `obsidian/world-historian-dashboard/` is optional.
 
 The Investment Specialist ledger defaults to `var/investment-specialist/ledger.sqlite` (or `${PAP_DATA_DIR}/investment-specialist/` when set); its watchlist, feeds, inbox, and snapshots all stay under that ignored directory. The optional online ingest stack (pdfplumber, pypdf, pypdfium2, feedparser, httpx — permissive licenses only) installs with `pip install -e '.[invest]'`; market quote backends (baostock/akshare/yfinance) are imported at runtime only when configured.

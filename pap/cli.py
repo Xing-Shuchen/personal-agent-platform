@@ -18,6 +18,7 @@ from . import run as run_mod
 from . import artifact as artifact_mod
 from . import scheduler as scheduler_mod
 from . import cognition as cognition_mod
+from .routing import resolve_route
 from .state import load_json
 
 
@@ -116,12 +117,14 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
         if args.agent and spec.name != args.agent:
             continue
         for job in spec.jobs:
+            route = resolve_route(job)
             rendered_args = json.dumps(job.args, ensure_ascii=False, sort_keys=True)
             state = "enabled" if spec.enabled and job.enabled else "disabled"
             runner = f"\trunner={job.runner}" if job.runner != "openclaw" else ""
             model = f"\tmodel={job.model}" if job.model is not None else ""
             print(f"{spec.name}/{job.name}\t{job.schedule}\t{job.skill}\t"
-                  f"delivery={job.delivery}\t{state}\targs={rendered_args}{runner}{model}")
+                  f"delivery={route.delivery}\t{state}\targs={rendered_args}{runner}{model}"
+                  f"\tsession={route.session}\troute={route.status}")
     return 0
 
 

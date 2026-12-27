@@ -44,17 +44,20 @@ def task_root(tmp_path, monkeypatch):
     config.write_text(textwrap.dedent("""\
         delivery:
           channel: feishu
-          account: default-bot
+          account: unused-page-only-account
         agents:
           test-agent:
             enabled: true
             jobs:
+              default-job:
+                delivery_account: default-bot
               override-job:
                 delivery_account: override-bot
         """))
     monkeypatch.setenv("OPENCLAW_CONFIG_PATH", str(tmp_path / "openclaw.json"))
     monkeypatch.setenv("PAP_OPENCLAW_CHANNEL", "feishu")
     monkeypatch.setenv("PAP_OPENCLAW_ACCOUNT", "env-bot")
+    monkeypatch.setenv("PAP_OPENCLAW_DELIVERY_TARGET", "hidden-recipient")
     return tmp_path
 
 
@@ -71,6 +74,8 @@ def test_delivery_names_and_local(task_root):
     assert '本地（不投送）</td>' in html
     assert '飞书 · 档案专员' in html  # Search text includes the destination.
     assert 'env-bot' not in html
+    assert 'hidden-recipient' not in html and 'unused-page-only-account' not in html
+    assert 'session=isolated' in html and '>Message<' in html
 
 
 @pytest.mark.parametrize("contents", [None, "{bad json", '{"bindings": null}'])
@@ -90,3 +95,20 @@ def test_optional_defaults_fall_back_to_environment(task_root, contents):
     else:
         config.write_text(contents)
     assert '飞书 · <small>env-bot</small>' in build_html(task_root)
+
+
+def test_preview_uses_execution_defaults_without_inventing_a_channel(task_root, monkeypatch):
+    from pap.routing import resolve_route
+    from pap.spec import load_platform
+    from scripts.install_agents import plan_jobs
+
+    (task_root / "var/config/agents.yaml").write_text("delivery: {channel: feishu, account: stale}\n")
+    monkeypatch.delenv("PAP_OPENCLAW_CHANNEL")
+    spec, = load_platform(task_root)
+    assert resolve_route(spec.jobs[0]).status == "unconfigured"
+    plan = plan_jobs(spec)
+    assert [job["route"] for job in plan] == ["unconfigured", "unconfigured", "local"]
+    html = build_html(task_root)
+    assert "未配置渠道" in html and "env-bot" in html and ">Unconfigured<" in html
+    assert "飞书" not in html and "stale" not in html
+    assert "hidden-recipient" not in html + str(plan)
