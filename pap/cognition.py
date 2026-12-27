@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from paplog import observe as paplog
+from pap.state import iter_jsonl
 from pap.retrieval import (TRANSFORMER_MODEL_ID, PairFeatures, cosine, embedding, hard_filter, pair_features, pair_family_key,
                             rank_score, select_stratified, time_bucket as _time_bucket,
                             terms as retrieval_terms, cooldown_active,
@@ -192,12 +193,8 @@ def _run_baseline(agent: str) -> dict[str, Any]:
         path = Path(os.environ.get("PAP_ROOT", ".")) / path
     if not path.is_file():
         return {"state":"unavailable", "reason":"PAP run audit is absent"}
-    rows=[]
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            row=json.loads(line)
-            if row.get("event")=="run.completed" and row.get("agent_id", row.get("agent"))==agent: rows.append(row)
-        except json.JSONDecodeError: continue
+    rows = [row for row in iter_jsonl(path)
+            if row.get("event") == "run.completed" and row.get("agent_id", row.get("agent")) == agent]
     rows=rows[-20:]
     fields=("input_tokens","output_tokens","cost")
     return {"state":"available","sample_runs":len(rows),"totals":{k:sum(float(r[k]) for r in rows if isinstance(r.get(k),(int,float))) for k in fields},"observed":{k:sum(r.get(k) is not None for r in rows) for k in fields},"missing":{"cached_input_tokens":True,"tool_result_bytes":True,"model_call_count":True}}

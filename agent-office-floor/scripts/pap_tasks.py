@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 from pap.schedule import _anchored_interval, _CLOCK_RE, _expand_field, _interval_minutes, matches_schedule  # noqa: E402
 from pap.scheduler import DEFAULT_SCHEDULER_STATE, JITTER_MAX_MINUTES, _jitter_minutes  # noqa: E402
 from pap.spec import load_platform  # noqa: E402
+from pap.state import iter_jsonl  # noqa: E402
 
 
 def next_nominal(schedule: str, now: datetime, timezone_name: str | None) -> str | None:
@@ -156,28 +157,21 @@ def run_metadata(path: Path, proc_root: Path = Path("/proc")) -> tuple[list[dict
         return [], [], 0, []
     starts: dict[str, dict] = {}
     completions: list[dict] = []
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict):
-                continue
-            run_id = _safe_id(record.get("run_id"))
-            if run_id is None:
-                continue
-            if record.get("event") == "run.started":
-                starts[run_id] = {"runId": run_id, "agentId": _safe_id(record.get("agent_id")),
-                                  "jobId": _safe_id(record.get("job_id")), "startedAt": _safe_time(record.get("started_at")),
-                                  "_pid": record.get("process_id"), "_start_ticks": record.get("process_start_ticks")}
-            elif record.get("event") == "run.completed":
-                start = starts.pop(run_id, None)
-                status = record.get("status")
-                completions.append({"runId": run_id, "agentId": _safe_id(record.get("agent_id")) or (start or {}).get("agentId"),
-                                    "jobId": _safe_id(record.get("job_id")) or (start or {}).get("jobId"),
-                                    "completedAt": _safe_time(record.get("completed_at")),
-                                    "status": status if isinstance(status, str) and status in {"success", "failed", "not_ready"} else None})
+    for record in iter_jsonl(path):
+        run_id = _safe_id(record.get("run_id"))
+        if run_id is None:
+            continue
+        if record.get("event") == "run.started":
+            starts[run_id] = {"runId": run_id, "agentId": _safe_id(record.get("agent_id")),
+                              "jobId": _safe_id(record.get("job_id")), "startedAt": _safe_time(record.get("started_at")),
+                              "_pid": record.get("process_id"), "_start_ticks": record.get("process_start_ticks")}
+        elif record.get("event") == "run.completed":
+            start = starts.pop(run_id, None)
+            status = record.get("status")
+            completions.append({"runId": run_id, "agentId": _safe_id(record.get("agent_id")) or (start or {}).get("agentId"),
+                                "jobId": _safe_id(record.get("job_id")) or (start or {}).get("jobId"),
+                                "completedAt": _safe_time(record.get("completed_at")),
+                                "status": status if isinstance(status, str) and status in {"success", "failed", "not_ready"} else None})
     active_runs: list[dict] = []
     open_runs: list[dict] = []
     for start in starts.values():

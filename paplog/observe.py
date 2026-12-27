@@ -87,8 +87,9 @@ class _Scope(AbstractContextManager["_Scope"], AbstractAsyncContextManager["_Sco
     def __enter__(self) -> "_Scope":
         parent = current() or _ambient_context()
         trace = dict(parent.get("trace", {})); execution = dict(parent.get("execution", {}))
-        trace.setdefault("trace_id", os.environ.get("TRACEPARENT", "").split("-")[1] if os.environ.get("TRACEPARENT", "").count("-") >= 3 else trace_id())
-        trace["parent_span_id"] = trace.get("span_id")
+        trace.setdefault("trace_id", trace_id())
+        if trace.get("span_id"):
+            trace["parent_span_id"] = trace["span_id"]
         trace["span_id"] = span_id()
         execution.setdefault("run_id", os.environ.get("PAP_RUN_ID") or ulid())
         if self.kind == "action":

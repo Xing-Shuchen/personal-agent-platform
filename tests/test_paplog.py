@@ -503,3 +503,21 @@ def test_tail_cli_prints_a_snapshot(tmp_path: Path, capsys) -> None:
     Ledger(tmp_path).emit({"event_name": "pap.test.tail"})
     assert paplog_main(["--directory", str(tmp_path), "tail", "--event", "pap.test.tail"]) == 0
     assert "pap.test.tail" in capsys.readouterr().out
+
+
+def test_child_operation_inherits_traceparent_then_parents_its_own_actions(tmp_path, monkeypatch):
+    observe.configure(tmp_path / "ledger")
+    trace_id, parent_id = "b" * 32, "a" * 16
+    monkeypatch.setenv("TRACEPARENT", f"00-{trace_id}-{parent_id}-01")
+    with observe.operation("sample.child"):
+        child = observe.current()["trace"]
+        assert child["trace_id"] == trace_id and child["parent_span_id"] == parent_id
+        with observe.action("sample.action"):
+            action = observe.current()["trace"]
+            assert action["parent_span_id"] == child["span_id"]
+            assert observe.event("sample.point")["trace"]["span_id"] == action["span_id"]
+        assert observe.current()["trace"] == child
+    assert observe.event("sample.sibling")["trace"]["parent_span_id"] == parent_id
+    events = observe.get_ledger().query(event="sample.child")
+    assert {row["trace"]["parent_span_id"] for row in events} == {parent_id}
+    assert {row["phase"] for row in events} == {"started", "completed"}

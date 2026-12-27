@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -72,29 +73,44 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
 
 def append_jsonl(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, ensure_ascii=False, sort_keys=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    with path.open("a+b") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        size = os.fstat(stream.fileno()).st_size
+        # Keep a truncated tail intact for inspection, but do not concatenate
+        # the next valid event with it. The lock also serializes long records.
+        if size and os.pread(stream.fileno(), 1, size - 1) != b"\n":
+            stream.write(b"\n")
+        stream.write(line)
+        stream.flush()
+
+
+def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    """Read LF-delimited UTF-8 objects. U+2028 and U+2029 are valid JSON text."""
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return
+    invalid = 0
+    with stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                invalid += 1
+                continue
+            if isinstance(record, dict):
+                yield record
+            else:
+                invalid += 1
+    if invalid:
+        logging.getLogger(__name__).warning("Skipped %d invalid JSONL records in %s", invalid, path.name)
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            # A truncated line (a writer killed mid-append, a full disk) must
-            # not permanently break `pap runs` / `pap artifact list`; the rest
-            # of the append-only log stays readable.
-            continue
-        if isinstance(record, dict):
-            out.append(record)
-    return out
+    return list(iter_jsonl(path))
 
 
 @contextmanager

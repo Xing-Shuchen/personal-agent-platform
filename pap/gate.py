@@ -19,7 +19,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .state import append_jsonl, file_lock, load_state, save_state
+from .state import append_jsonl, file_lock, iter_jsonl, load_state, save_state
 
 DEFAULT_DB = Path("var/state/gate-state.json")
 DEFAULT_LOG = Path("var/state/gate-log.jsonl")
@@ -157,21 +157,7 @@ def decide(
 
 
 def history(agent: str | None = None, log_path: Path = DEFAULT_LOG) -> list[dict]:
-    records = []
-    if log_path.exists():
-        for line in log_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                # A truncated append must not make the whole audit log unreadable.
-                continue
-            if not isinstance(rec, dict):
-                continue
-            if agent is None or rec.get("agent") == agent:
-                records.append(rec)
-    return records
+    return [row for row in iter_jsonl(log_path) if agent is None or row.get("agent") == agent]
 
 
 def _print_decision(decision: GateDecision) -> None:

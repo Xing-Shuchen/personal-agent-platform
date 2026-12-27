@@ -151,3 +151,14 @@ class PapTasksTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_projector_recovers_complete_runs_around_damaged_bytes(tmp_path):
+    path = tmp_path / "runs.jsonl"
+    start = {"event": "run.started", "run_id": "a", "agent_id": "sample", "input": "a\u2028b"}
+    finish = {"event": "run.completed", "run_id": "a", "status": "success"}
+    path.write_bytes(json.dumps(start, ensure_ascii=False).encode() + b"\n\xff\n"
+                     + json.dumps(finish).encode() + b'\n{"message":"\xe4\xb8')
+    active, pending, count, recent = pap_tasks.run_metadata(path)
+    assert active == pending == [] and count == 0
+    assert recent[0]["agentId"] == "sample" and recent[0]["status"] == "success"
