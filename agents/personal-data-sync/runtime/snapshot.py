@@ -261,6 +261,14 @@ def detect_health_screen_anomaly(
     }
 
 
+_SOURCE_NAMES = {
+    "profile_yaml": "profile", "finance_csv": "finance", "orders_csv": "orders",
+    "thoughts_jsonl": "thoughts", "health_jsonl": "health", "medical_labs": "labs",
+    "activitywatch": "screen_time", "caldav_ics": "calendar", "mbsync_imap": "email",
+    "brokerage_csv": "investment",
+}
+
+
 def check_staleness(
     conn: sqlite3.Connection,
     layout: db.PDSLayout,
@@ -269,25 +277,29 @@ def check_staleness(
 ) -> list[dict[str, Any]]:
     """Check sync_cursors against SLA thresholds for Staleness Guard (§5.3.3)."""
     now_dt = now or datetime.now(ZoneInfo("UTC"))
-    sla_map = dict(DEFAULT_SLA_HOURS)
+    cfg = {}
     if layout.sources_yaml.is_file():
         cfg = yaml.safe_load(layout.sources_yaml.read_text(encoding="utf-8")) or {}
-        for name, scfg in (cfg.get("sources") or {}).items():
-            if isinstance(scfg, dict) and "sla_hours" in scfg:
-                sla_map[name] = int(scfg["sla_hours"])
+    sources = cfg.get("sources") or {}
+    default_sla = int(cfg.get("default_sla_hours", 168))
 
     warnings: list[dict[str, Any]] = []
-    rows = conn.execute("SELECT * FROM sync_cursors ORDER BY source_id").fetchall()
-    for r in rows:
-        sid = r["source_id"]
-        dom = r["domain"]
+    for r in conn.execute("SELECT * FROM v_sync_progress ORDER BY source_id"):
+        sid, dom = r["source_id"], r["domain"]
+        options = [sources.get(key) or {} for key in (sid, _SOURCE_NAMES.get(sid), dom)]
+        if next((option["enabled"] for option in options if "enabled" in option), True) is False:
+            continue
         failures = int(r["consecutive_failures"] or 0)
-        sla_h = sla_map.get(dom, sla_map.get(sid, 168))
+        sla_h = next((int(option["sla_hours"]) for option in options if "sla_hours" in option),
+                     DEFAULT_SLA_HOURS.get(dom, default_sla))
         last_ok = r["last_success_at"]
+        # Start the grace period once for an empty source. Pre-upgrade
+        # cursors continue to use last_success_at until their first scan.
+        watermark = r["last_data_at"] or r["first_scan_at"] or last_ok
         age_h = None
         stale = False
-        if last_ok:
-            dt = parse_iso_datetime(last_ok, "UTC")
+        if watermark:
+            dt = parse_iso_datetime(watermark, "UTC")
             age_h = (now_dt.astimezone(dt.tzinfo) - dt).total_seconds() / 3600.0
             if age_h > sla_h:
                 stale = True
@@ -298,6 +310,8 @@ def check_staleness(
                 "source_id": sid,
                 "domain": dom,
                 "last_success_at": last_ok,
+                "last_attempt_at": r["last_attempt_at"],
+                "last_data_at": r["last_data_at"],
                 "age_hours": round(age_h, 1) if age_h is not None else None,
                 "sla_hours": sla_h,
                 "consecutive_failures": failures,
@@ -369,8 +383,8 @@ def compile_panorama_snapshot(
         lines.append("## ⚠️ 数据时效与断流告警")
         for w in staleness:
             lines.append(
-                f"- ⚠️ 数据时效提示：您的[{w['domain']}/{w['source_id']}]最新同步截止于 "
-                f"{w['last_success_at'] or '从未'} (连续失败={w['consecutive_failures']}, SLA={w['sla_hours']}h)。"
+                f"- ⚠️ 数据时效提示：您的[{w['domain']}/{w['source_id']}]上次数据更新于 "
+                f"{w['last_data_at'] or '尚无记录'}，上次成功扫描于 {w['last_success_at'] or '从未'} (连续失败={w['consecutive_failures']}, SLA={w['sla_hours']}h)。"
             )
         lines.append("")
 

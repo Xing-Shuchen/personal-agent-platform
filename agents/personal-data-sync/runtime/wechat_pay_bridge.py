@@ -448,5 +448,5 @@ def ingest_wechat_pay_archive(
 
     stats["byte_offset"] = end_offset
     new_cursor = json.dumps({"inode": inode, "byte_offset": end_offset}, ensure_ascii=False)
-    db.record_sync_success(conn, source_id, "consumption", cursor_value=new_cursor)
+    db.record_sync_success(conn, source_id, "consumption", cursor_value=new_cursor, advanced=stats["inserted"] > 0)
     return stats

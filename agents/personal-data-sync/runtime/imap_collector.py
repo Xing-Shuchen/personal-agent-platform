@@ -388,7 +388,7 @@ def _sync_single_folder(
     new_cursor = json.dumps({"layout": 2, "uidvalidity": uidvalidity, "last_uid": highest_uid,
                              "retry_uid": failed_uid})
     if failed_uid is None:
-        db.record_sync_success(conn, source_id, "email", cursor_value=new_cursor)
+        db.record_sync_success(conn, source_id, "email", cursor_value=new_cursor, advanced=fetched > 0)
     else:
         with conn:
             conn.execute(

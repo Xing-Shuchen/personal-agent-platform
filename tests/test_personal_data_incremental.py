@@ -593,3 +593,65 @@ def test_combined_order_payment_has_one_consistent_projection_and_cannot_be_reus
     lifecycle.forget_records(layout, conn, record_id=removed)
     assert {i["order_record_id"] for i in items()} == linked
     assert ingestors.link_orders_to_payments(conn) == 0
+
+
+def test_source_threshold_beats_alias_domain_and_global_fallbacks(store):
+    from datetime import datetime, timedelta, timezone
+
+    layout, conn, _ = store
+    snapshot = import_module(f"{runtime}.snapshot")
+    layout.sources_yaml.write_text(
+        "default_sla_hours: 4\nsources:\n  device: {sla_hours: 1}\n  health: {sla_hours: 2}\n"
+        "  labs: {sla_hours: 3}\n  skipped: {enabled: false, sla_hours: 1}\n")
+    for source in ("device", "other", "medical_labs", "skipped", "misc"):
+        db.record_sync_success(conn, source, "custom" if source == "misc" else "health")
+    now = datetime.now(timezone.utc) + timedelta(hours=5)
+    assert {w["source_id"]: w["sla_hours"] for w in snapshot.check_staleness(conn, layout, now=now)} == {
+        "device": 1, "other": 2, "medical_labs": 3, "misc": 4}
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_empty_or_duplicate_scans_do_not_advance_the_data_watermark(store, monkeypatch, empty):
+    from datetime import datetime, timedelta, timezone
+
+    layout, conn, _ = store
+    snapshot = import_module(f"{runtime}.snapshot")
+    layout.sources_yaml.write_text("sources:\n  health_jsonl: {sla_hours: 1}\n")
+    clock = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+    monkeypatch.setattr(db, "datetime", Clock)
+    path = layout.health_dir / "steps.jsonl"
+    row = dict(occurred_at=clock.isoformat(), entity_type="step_bucket", steps=500)
+    if not empty:
+        path.write_text(json.dumps(row) + "\n")
+    ingestors.ingest_health_jsonl(*store)
+    start = clock
+    for _ in range(3):
+        clock += timedelta(minutes=35)
+        ingestors.ingest_health_jsonl(*store)
+    warning, = snapshot.check_staleness(conn, layout, now=clock)
+    assert warning["last_success_at"] == warning["last_attempt_at"] == clock.isoformat()
+    assert warning["last_data_at"] == (None if empty else start.isoformat())
+    assert warning["age_hours"] == 1.8
+    row.update(occurred_at=clock.isoformat(), steps=501)
+    path.write_text(json.dumps(row) + "\n")
+    ingestors.ingest_health_jsonl(*store)
+    assert not snapshot.check_staleness(conn, layout, now=clock)
+
+
+def test_progress_migration_keeps_old_sources_stale_on_first_empty_scan(store):
+    layout, conn, _ = store
+    with conn:
+        conn.execute("DROP VIEW v_sync_progress")
+        conn.execute("DROP TABLE source_progress")
+        conn.execute("DELETE FROM schema_migrations WHERE version='0005_source_progress'")
+        conn.execute("INSERT INTO sync_cursors(source_id,domain,last_success_at) "
+                     "VALUES ('health_jsonl','health','2001-01-01T00:00:00+00:00')")
+    assert db.apply_migrations(conn) == ["0005_source_progress"]
+    ingestors.ingest_health_jsonl(*store)
+    snapshot = import_module(f"{runtime}.snapshot")
+    warning, = snapshot.check_staleness(conn, layout)
+    assert warning["source_id"] == "health_jsonl" and warning["last_data_at"] is None

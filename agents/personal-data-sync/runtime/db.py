@@ -661,9 +661,7 @@ BACKOFF_SCHEDULE_MINUTES = (1, 5, 15, 60)
 def get_sync_cursor(conn: sqlite3.Connection, source_id: str) -> dict[str, Any] | None:
     row = conn.execute(
         """
-        SELECT source_id, domain, cursor_value, last_success_at, last_attempt_at,
-               consecutive_failures, backoff_until, last_error
-        FROM sync_cursors
+        SELECT * FROM v_sync_progress
         WHERE source_id = ?
         """,
         (source_id,),
@@ -688,7 +686,10 @@ def record_sync_success(
     source_id: str,
     domain: str,
     cursor_value: str | None = None,
+    *,
+    advanced: bool = True,
 ) -> None:
+    """Separate a healthy scan from the arrival of new or changed data."""
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     conn.execute(
         """
@@ -706,6 +707,12 @@ def record_sync_success(
             last_error = NULL
         """,
         (source_id, domain, cursor_value, now, now),
+    )
+    conn.execute(
+        """INSERT INTO source_progress(source_id,first_scan_at,last_data_at) VALUES (?,?,?)
+           ON CONFLICT(source_id) DO UPDATE SET
+             last_data_at=COALESCE(excluded.last_data_at,source_progress.last_data_at)""",
+        (source_id, now, now if advanced else None),
     )
     conn.commit()
 

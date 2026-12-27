@@ -77,6 +77,11 @@ FORBIDDEN_PROFILE_KEYS = frozenset({
 _BANK_FEE_KEYWORDS = ("年费", "账户管理费", "综合服务包", "增值服务费", "服务费", "annual fee", "account fee")
 
 
+def _record_scan(conn: sqlite3.Connection, source: str, domain: str, stats: dict[str, int]) -> None:
+    advanced = any(stats.get(action, 0) for action in ("inserted", "updated", "cancelled"))
+    db.record_sync_success(conn, source, domain, advanced=advanced)
+
+
 def _load_aliases(layout: db.PDSLayout) -> dict[str, str]:
     if not layout.aliases_yaml.is_file():
         return {}
@@ -234,7 +239,7 @@ def ingest_profile_yamls(
             else:
                 stats["duplicates"] += 1
 
-    db.record_sync_success(conn, "profile_yaml", "identity")
+    _record_scan(conn, "profile_yaml", "identity", stats)
     return stats
 
 
@@ -379,7 +384,7 @@ def ingest_finance_csv(
 
     if backfill_mode and pending_commits > 0:
         conn.commit()
-    db.record_sync_success(conn, "finance_csv", "banking")
+    _record_scan(conn, "finance_csv", "banking", stats)
     return stats
 
 
@@ -464,7 +469,7 @@ def ingest_orders_csv(
                 stats["duplicates"] += 1
 
     stats.update(payments.match(conn, aliases))
-    db.record_sync_success(conn, "orders_csv", "consumption")
+    _record_scan(conn, "orders_csv", "consumption", stats)
     return stats
 
 
@@ -553,7 +558,7 @@ def ingest_thoughts_jsonl(
                 stats["inserted"] += 1
             else:
                 stats["duplicates"] += 1
-    db.record_sync_success(conn, "thoughts_jsonl", "goal_thought")
+    _record_scan(conn, "thoughts_jsonl", "goal_thought", stats)
     return stats
 
 
@@ -682,7 +687,7 @@ def ingest_health_jsonl(
         )
         stats[db.upsert_projection(conn, rec, tombstones_db=layout.tombstones_db)] += 1
 
-    db.record_sync_success(conn, "health_jsonl", "health")
+    _record_scan(conn, "health_jsonl", "health", stats)
     return stats
 
 
@@ -750,7 +755,7 @@ def ingest_lab_results(
             else:
                 stats["duplicates"] += 1
 
-    db.record_sync_success(conn, "medical_labs", "health")
+    _record_scan(conn, "medical_labs", "health", stats)
     return stats
 
 
@@ -834,7 +839,7 @@ def ingest_screen_time(
             else:
                 stats["duplicates"] += 1
 
-    db.record_sync_success(conn, "activitywatch", "device_screen")
+    _record_scan(conn, "activitywatch", "device_screen", stats)
     return stats
 
 
@@ -882,7 +887,7 @@ def ingest_calendar_ics(
                 continue
             stats[outcome] += 1
 
-    db.record_sync_success(conn, "caldav_ics", "calendar")
+    _record_scan(conn, "caldav_ics", "calendar", stats)
     return stats
 
 
@@ -1036,7 +1041,7 @@ def ingest_maildir(
             scanner.quarantine_file(eml_path, layout.quarantine_dir, f"malformed_eml: {exc}", [])
             stats["quarantined"] += 1
 
-    db.record_sync_success(conn, "mbsync_imap", "email")
+    _record_scan(conn, "mbsync_imap", "email", stats)
     return stats
 
 
@@ -1110,7 +1115,7 @@ def ingest_holdings_csv(
                 stats["inserted"] += 1
             else:
                 stats["duplicates"] += 1
-    db.record_sync_success(conn, "brokerage_csv", "investment")
+    _record_scan(conn, "brokerage_csv", "investment", stats)
     return stats
 
 

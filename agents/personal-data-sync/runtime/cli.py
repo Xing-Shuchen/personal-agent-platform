@@ -270,7 +270,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "SELECT domain, COUNT(*) AS cnt FROM records WHERE status = 'active' GROUP BY domain"
             ).fetchall()
         }
-        cursors = [dict(r) for r in conn.execute("SELECT * FROM sync_cursors ORDER BY source_id").fetchall()]
+        cursors = [dict(r) for r in conn.execute("SELECT * FROM v_sync_progress ORDER BY source_id").fetchall()]
         pending_obs = conn.execute("SELECT COUNT(*) FROM staging_observations WHERE status = 'pending'").fetchone()[0]
         needs_review = conn.execute("SELECT COUNT(*) FROM records WHERE status = 'needs_review'").fetchone()[0]
         quarantine_cnt = len(list(layout.quarantine_dir.glob("*.err.json"))) if layout.quarantine_dir.is_dir() else 0
