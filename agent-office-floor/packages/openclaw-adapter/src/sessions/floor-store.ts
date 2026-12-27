@@ -1,4 +1,5 @@
 import { emptyFloorState, isFloorState } from '@pap/floor-contract';
+import { refreshRelation } from '../normalization/relations.ts';
 import type { FloorAgent, FloorConnection, FloorHandoff, FloorProgress, FloorState, FloorUpdate, RunOutcome } from '@pap/floor-contract';
 
 type Listener = (update: FloorUpdate) => void;
@@ -38,6 +39,36 @@ export class FloorStore {
     return () => this.listeners.delete(listener);
   }
   private publish(update: FloorUpdate, state: FloorState): void {
+    if (state.agents !== this.state.agents) {
+      const affected = new Set<string>();
+      if (update.type === 'snapshot') {
+        for (const id of Object.keys(state.agents)) affected.add(id);
+      } else {
+        for (const id of [...update.removeIds, ...update.upserts.map(agent => agent.id)]) {
+          affected.add(id);
+          for (const row of [this.state.agents[id], state.agents[id]]) {
+            if (row?.relation.parentId) affected.add(row.relation.parentId);
+            for (const child of row?.relation.childIds ?? []) affected.add(child);
+          }
+        }
+      }
+      const changed = new Map<string, FloorAgent>();
+      for (const id of affected) {
+        const row = state.agents[id];
+        if (!row) continue;
+        const next = refreshRelation(row, state.agents);
+        if (next !== row) changed.set(id, next);
+      }
+      if (changed.size) {
+        state = { ...state, agents: { ...state.agents, ...Object.fromEntries(changed) } };
+        if (update.type === 'snapshot') update = { type: 'snapshot', state };
+        else {
+          const upserts = new Map(update.upserts.map(agent => [agent.id, agent]));
+          for (const [id, agent] of changed) upserts.set(id, agent);
+          update = { ...update, upserts: [...upserts.values()] };
+        }
+      }
+    }
     if (!isFloorState(state)) throw new Error('invalid server FloorState');
     this.state = state;
     for (const listener of this.listeners) listener(update);

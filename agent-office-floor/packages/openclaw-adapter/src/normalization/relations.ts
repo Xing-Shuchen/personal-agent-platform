@@ -8,6 +8,25 @@ const parentInstanceMatches = (child: Entry, parent: Entry): boolean =>
   (typeof child.row.parentSessionId === 'string' && child.row.parentSessionId.length > 0 &&
     child.row.parentSessionId === parent.agent.session.sessionId);
 
+function runningChildren(ids: readonly string[] | null, get: (id: string) => FloorAgent | undefined): number | null {
+  return ids?.filter(id => {
+    const child = get(id);
+    return child?.freshness === 'fresh' && child.work.status === 'running';
+  }).length ?? null;
+}
+
+/** Recompute a directly affected relation from the same roster sent to the browser. */
+export function refreshRelation(agent: FloorAgent, agents: Readonly<Record<string, FloorAgent>>): FloorAgent {
+  const old = agent.relation;
+  if (old.childIds === null && old.parentId === null) return agent;
+  const parentId = old.parentId && agents[old.parentId] ? old.parentId : null;
+  const childIds = old.childIds?.filter(id => agents[id]?.relation.parentId === agent.id) ?? null;
+  const runningVisibleChildren = runningChildren(childIds, id => agents[id]);
+  if (parentId === old.parentId && childIds?.length === old.childIds?.length &&
+      runningVisibleChildren === old.runningVisibleChildren) return agent;
+  return { ...agent, relation: { parentId, childIds, runningVisibleChildren } };
+}
+
 /** Link only unambiguous visible rows. Relation state never changes direct activity. */
 export function linkSessionRelations(entries: readonly Entry[]): FloorAgent[] {
   const byKey = new Map<string, Entry[]>();
@@ -61,7 +80,7 @@ export function linkSessionRelations(entries: readonly Entry[]): FloorAgent[] {
     return { ...agent, relation: {
       parentId: parents.get(agent.id) ?? null,
       childIds,
-      runningVisibleChildren: childIds?.filter(id => byId.get(id)?.work.status === 'running').length ?? null
+      runningVisibleChildren: runningChildren(childIds, id => byId.get(id))
     } };
   });
 }
