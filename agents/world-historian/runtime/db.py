@@ -283,6 +283,36 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
             raise ChronicleError(f"{where} must be a non-empty id or ref")
         return refs.get(value, value)
 
+    def merge_question(thread_id: str, item: dict[str, Any]) -> None:
+        question = _required(item, "question", "question")
+        if not isinstance(question, str) or not question.strip():
+            raise ChronicleError("question must be a non-empty string")
+        identifier = item.get("id")
+        if not identifier:
+            # Embedded strings have no id. Reuse an explicit top-level id
+            # when that text identifies one question in this thread.
+            matches = conn.execute("SELECT id FROM open_questions WHERE thread_id=? AND question=? LIMIT 2",
+                                   (thread_id, question)).fetchall()
+            if len(matches) > 1:
+                raise ChronicleError("ambiguous question text; supply its id")
+            identifier = matches[0][0] if matches else _stable("qst", thread_id, question)
+        old = conn.execute("SELECT thread_id,status,answer_event_id FROM open_questions WHERE id=?",
+                           (identifier,)).fetchone()
+        if old and old["thread_id"] != thread_id:
+            raise ChronicleError("question id already belongs to another thread")
+        status = item.get("status", old["status"] if old else "open")
+        answer = old["answer_event_id"] if old else None
+        if "answer_event_ref" in item:
+            ref = item["answer_event_ref"]
+            answer = resolve(ref, "question.answer_event_ref") if ref is not None else None
+        if item.get("status") == "open":
+            answer = None
+        conn.execute(
+            """INSERT INTO open_questions(id,thread_id,question,status,answer_event_id,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET question=excluded.question,
+               status=excluded.status,answer_event_id=excluded.answer_event_id,updated_at=excluded.updated_at""",
+            (identifier, thread_id, question, status, answer, now, now))
+
     def ensure_entity(raw_entity: object, where: str) -> tuple[str, str]:
         if isinstance(raw_entity, str):
             name, kind, role = raw_entity, "unknown", "mentioned"
@@ -379,14 +409,7 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
             for question in item.get("questions", []):
                 if not isinstance(question, str) or not question.strip():
                     raise ChronicleError("thread.questions must contain non-empty strings")
-                qid = _stable("qst", identifier, question)
-                conn.execute(
-                    """INSERT INTO open_questions
-                       (id, thread_id, question, status, created_at, updated_at)
-                       VALUES (?, ?, ?, 'open', ?, ?)
-                       ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at""",
-                    (qid, identifier, question, now, now),
-                )
+                merge_question(identifier, {"question": question})
             for raw_query in item.get("watch_queries", []):
                 query = raw_query if isinstance(raw_query, str) else raw_query.get("query")
                 kind = "exact" if isinstance(raw_query, str) else raw_query.get("kind", "exact")
@@ -645,19 +668,8 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
 
         for item in _items(bundle, "questions"):
             thread_id = resolve(_required(item, "thread_ref", "question"), "question.thread_ref")
-            question = str(_required(item, "question", "question"))
-            identifier = str(item.get("id") or _stable("qst", thread_id, question))
             touched.add(thread_id)
-            answer_ref = item.get("answer_event_ref")
-            conn.execute(
-                """INSERT INTO open_questions
-                   (id, thread_id, question, status, answer_event_id, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(id) DO UPDATE SET status=excluded.status,
-                     answer_event_id=excluded.answer_event_id, updated_at=excluded.updated_at""",
-                (identifier, thread_id, question, item.get("status", "open"),
-                 resolve(answer_ref, "question.answer_event_ref") if answer_ref else None, now, now),
-            )
+            merge_question(thread_id, item)
             counts["questions"] = counts.get("questions", 0) + 1
 
         for item in _items(bundle, "watch_queries"):

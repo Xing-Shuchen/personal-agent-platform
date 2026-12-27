@@ -161,20 +161,26 @@ def ingest_feed(
     Returns ``{"source", "fetched", "added", "error"}``; network or parse
     problems are reported in ``error`` and never raise.
     """
+    invalid: dict[str, int] = {}
     try:
         body = fetch(feed_url)
-        entries = ccporg.feed_entries(body) if feed_url == ccporg.URL else parse_feed(body)
+        entries = ccporg.feed_entries(body, invalid=invalid) if feed_url == ccporg.URL else parse_feed(body)
     except Exception as exc:  # noqa: BLE001 — one bad feed must not kill the run
         return {"source": feed_name, "fetched": 0, "added": 0,
                 "error": f"{type(exc).__name__}: {exc}"}
 
     now = _now()
     added = 0
+    savepoint = False
     try:
+        conn.execute("SAVEPOINT feed_import")
+        savepoint = True
         with (paplog.database("world-historian.sources", effect="write",
                               attributes={"feed.name": feed_name, "candidate_count": min(len(entries), max_entries)})
               if _observed() else nullcontext()):
-            for entry in entries[:max_entries]:
+            for entry in entries:
+                if added >= max_entries:
+                    break
                 url = entry["link"]
                 title = entry["title"]
                 published = entry["published"]
@@ -205,19 +211,21 @@ def ingest_feed(
                      content_hash, metadata, now),
                 )
                 added += 1
-            conn.commit()
-    except sqlite3.Error as exc:
-        # A database-side failure for one feed (e.g. "database is locked" from
-        # a concurrent store-bundle writer) is this feed's error; it must not
-        # abort the other feeds or the whole run. Nothing was committed.
-        try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
+        conn.execute("RELEASE feed_import")
+    except Exception as exc:
+        # A source may fail during decoding, projection or persistence. Preserve
+        # any transaction owned by the caller and keep subsequent feeds usable.
+        if savepoint:
+            try:
+                conn.execute("ROLLBACK TO feed_import")
+                conn.execute("RELEASE feed_import")
+            except sqlite3.Error:
+                if getattr(conn, "in_transaction", False):
+                    raise
         return {"source": feed_name, "fetched": len(entries), "added": 0,
                 "error": f"{type(exc).__name__}: {exc}"}
     return {"source": feed_name, "fetched": len(entries), "added": added,
-            "error": None}
+            "skipped_invalid": sum(invalid.values()), "invalid_reasons": invalid, "error": None}
 
 
 def configured_rss_sources(config_path: Path | None = None) -> list[dict[str, str]]:

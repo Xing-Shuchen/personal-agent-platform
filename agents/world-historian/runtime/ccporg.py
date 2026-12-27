@@ -24,29 +24,41 @@ def valid_link(value):
         return False
 
 
-def events(text, *, since=None, today=None, senior=False):
+def events(text, *, since=None, today=None, senior=False, invalid=None):
     data = json.loads(text)
-    if data.get("schema") != "diorama-events-v1" or not isinstance(data.get("events"), list):
+    if not isinstance(data, dict) or data.get("schema") != "diorama-events-v1" or not isinstance(data.get("events"), list):
         raise ValueError("Unexpected CCPOrg events schema")
     today = today or datetime.now(CHINA).date()
     rows = []
+    def skip(reason):
+        if invalid is not None:
+            invalid[reason] = invalid.get(reason, 0) + 1
+
     for item in data["events"]:
         if not isinstance(item, dict) or not all(isinstance(item.get(k), str)
                                                 for k in ("date", "name", "type", "rank")):
+            skip("required_fields")
+            continue
+        if any(k in item and not isinstance(item[k], str)
+               for k in ("title", "office", "region", "prev", "new", "from")):
+            skip("text_fields")
             continue
         try:
             day = date.fromisoformat(item["date"])
         except ValueError:
+            skip("date")
             continue
         if day > today or (since and day < since) or (senior and item["rank"] not in SENIOR):
             continue
         if not item["name"].strip() or item["type"] not in STAGES:
+            skip("name_or_type")
             continue
         links = [item.get("url")]
         if isinstance(item.get("sources"), list):
             links.extend(s.get("url") for s in item["sources"] if isinstance(s, dict))
         links = list(dict.fromkeys(link for link in links if valid_link(link)))
         if not links:
+            skip("links")
             continue
         row = {key: item[key] for key in (
             "id", "pid", "date", "name", "type", "rank", "region", "prev", "prevStart",
@@ -56,9 +68,9 @@ def events(text, *, since=None, today=None, senior=False):
     return sorted(rows, key=lambda r: r["date"], reverse=True)
 
 
-def feed_entries(text, *, today=None):
+def feed_entries(text, *, today=None, invalid=None):
     today = today or datetime.now(CHINA).date()
-    rows = events(text, since=today - timedelta(days=6), today=today, senior=True)
+    rows = events(text, since=today - timedelta(days=6), today=today, senior=True, invalid=invalid)
     return [
         dict(title=f"【{r['type']}·待核】{r['name']}｜{r.get('title') or r.get('office', '')}",
              link=r["links"][0], published=r["date"] + "T00:00:00+08:00",

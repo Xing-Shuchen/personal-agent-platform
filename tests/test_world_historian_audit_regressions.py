@@ -351,3 +351,71 @@ def test_daily_stats_tolerates_missing_and_truncated_run_logs(tmp_path, capsys):
     cli._print_daily_stats(conn, "2026-09-16", partial)
     out = capsys.readouterr().out
     assert "job world-historian/world-feeds delivery:not-attempted=1 success=1" in out
+
+
+@pytest.mark.parametrize("explicit_id", [False, True])
+def test_open_question_partial_import_preserves_answer_until_reopened(tmp_path, explicit_id):
+    conn = fresh(tmp_path)
+    thread = {"id": "t", "title": "Topic"}
+    q = {"thread_ref": "t", "question": "What happened?"}
+    if explicit_id:
+        q.update(id="explicit")
+    db.store_bundle(conn, {
+        "threads": [thread], "events": [{"id": "answer", "summary": "Found", "thread_refs": ["t"]}],
+        "questions": [dict(q, status="answered", answer_event_ref="answer")]})
+    def state():
+        row, = conn.execute("SELECT status,answer_event_id FROM open_questions").fetchall()
+        return tuple(row)
+    for _ in range(2):
+        db.store_bundle(conn, {"questions": [q]})
+        db.store_bundle(conn, {"threads": [dict(thread, questions=[q["question"]])]})
+        assert state() == ("answered", "answer")
+    db.store_bundle(conn, {"questions": [dict(q, status="open")]})
+    assert state() == ("open", None)
+
+
+def _feed(conn, rows, limit=30):
+    return feeds.ingest_feed(conn, feed_name=feeds.ccporg.PUBLISHER, feed_url=feeds.ccporg.URL,
+                             fetch=lambda _: json.dumps({"schema": "diorama-events-v1", "events": rows}),
+                             max_entries=limit)
+
+
+def _lead(n):
+    return dict(date=str(datetime.now(CST).date()), type="任职", rank="副部", title="示例公告",
+                url=f"https://example.test/notice/{n}", id=n, name=f"示例人员{n}")
+
+
+def test_feed_budget_counts_unseen_ids_and_reports_type_errors(tmp_path):
+    conn = fresh(tmp_path)
+    rows = [_lead(i) for i in range(31)]
+    rows.insert(1, rows[0])
+    rows.extend([dict(_lead(40), title=99), dict(_lead(41), office=[]), dict(_lead(42), name=None)])
+    first = _feed(conn, rows)
+    assert not first["error"] and first["added"] == 30 and first["skipped_invalid"] == 3
+    assert _feed(conn, rows)["added"] == 1
+    assert _feed(conn, rows)["added"] == 0
+    assert conn.execute("SELECT count(*) FROM sources").fetchone()[0] == 31
+    assert not conn.in_transaction
+
+
+@pytest.mark.parametrize("outer", [True, False])
+def test_single_feed_non_sql_failure_rolls_back_only_this_source(tmp_path, monkeypatch, outer):
+    conn = fresh(tmp_path)
+    if outer:
+        conn.execute("BEGIN")
+        conn.execute("CREATE TABLE keep_outer(value TEXT)")
+    original = feeds._content_hash
+    def broken(title, url, published):
+        if url.endswith("/1"):
+            raise TypeError("bad item")
+        return original(title, url, published)
+    monkeypatch.setattr(feeds, "_content_hash", broken)
+    failed = _feed(conn, [_lead(0), _lead(1)])
+    assert "bad item" in failed["error"] and failed["added"] == 0
+    assert conn.in_transaction == outer
+    assert _feed(conn, [_lead(2)])["added"] == 1
+    assert conn.in_transaction == outer
+    assert conn.execute("SELECT count(*) FROM sources").fetchone()[0] == 1
+    if outer:
+        conn.execute("SELECT * FROM keep_outer")
+        conn.rollback()
