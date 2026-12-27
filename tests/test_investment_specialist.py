@@ -1330,3 +1330,102 @@ def test_pap_validate_includes_investment_specialist():
     assert result.returncode == 0, result.stderr
     names = {item["name"] for item in json.loads(result.stdout)}
     assert "investment-specialist" in names
+
+
+@pytest.fixture
+def split_scan(capsys, cli_env, monkeypatch):
+    state, db_path, _ = cli_env
+    db_mod.ensure_state_dirs(state)
+    cid = "CN:600000"
+    days = trading_days(date(2026, 1, 5), 96)
+    factors = [1.0] * 94 + [2.0, 4.0]
+    bars = bars_from_closes(days, [21.0 / f for f in factors], factors=factors)
+    adapter = cn_mod.CNMarketAdapter(
+        bar_fetcher=lambda *args: bars, disclosure_fetcher=lambda *args: [],
+    )
+    monkeypatch.setattr(cli_mod, "get_adapter", lambda *a, **kw: adapter)
+    monkeypatch.setattr(sg_mod, "_default_decide", lambda *a, **kw: {"allowed": True, "reason": "test"})
+    conn = db_mod.connect(db_path)
+    db_mod.upsert_instrument(conn, cid, watch_tier="holding")
+    card = make_thesis_record(cid, thesis_id="before")
+    card["kill_criteria"].extend([
+        {"type": "fundamental_metric", "metric": "growth", "op": "<", "value": 20},
+        {"type": "event_deadline", "expected": "业绩预告", "by_date": "2030-01-01"},
+    ])
+    db_mod.upsert_thesis(conn, card)
+
+    def scan(idx=-1):
+        return run_cli(capsys, "--db", str(db_path), "--state-dir", str(state),
+                       "close-scan", "--market", "CN", "--date", days[idx].isoformat())
+    try:
+        yield conn, cid, days, scan
+    finally:
+        conn.close()
+
+
+def test_close_scan_replays_are_per_card_and_backfill_preserves_live_basis(split_scan):
+    conn, cid, days, scan = split_scan
+    assert scan(-3)["rc"] == 0
+    db_mod.upsert_thesis(conn, make_thesis_record(
+        cid, thesis_id="already_adjusted", basis=2, stop=10, target=15, reference=12.5,
+        entry_low=12, entry_high=13,
+    ))
+    changed = scan(-2)["json"]["corporate_action_adjustments"]
+    assert [adj["thesis_id"] for adj in changed] == ["before"]
+    assert not scan(-2)["json"]["corporate_action_adjustments"]
+    assert [c["stop_loss"] for c in db_mod.active_theses(conn, cid)] == [10, 10]
+    assert len(scan()["json"]["corporate_action_adjustments"]) == 2
+    before = db_mod.active_theses(conn, cid)
+    assert [c["stop_loss"] for c in before] == [5, 5]
+    for idx in (-3, -2, -1):
+        result = scan(idx)["json"]
+        assert not result["corporate_action_adjustments"] and not result["errors"]
+        assert db_mod.active_theses(conn, cid) == before
+    assert db_mod.latest_snapshot(conn, cid)["trade_date"] == days[-1].isoformat()
+
+
+def test_split_prices_and_rules_survive_reload_and_first_scan_without_prior_snapshot(split_scan):
+    conn, cid, _, scan = split_scan
+    original = db_mod.active_theses(conn, cid)[0]
+    assert scan(-2)["rc"] == 0
+    stored = db_mod.active_theses(conn, cid)[0]
+    assert stored["stop_loss"] == stored["kill_criteria"][0]["value"] == 10
+    assert stored["kill_criteria"][0]["note"] == "破位"
+    assert stored["kill_criteria"][1:] == original["kill_criteria"][1:]
+    snapshot = db_mod.latest_snapshot(conn, cid)
+    assert "THESIS_STOP_BREACH" not in snapshot["signal_flags"]
+    audit = ta_mod.audit_active_theses([stored], latest_snapshots={cid: snapshot})[0]
+    assert not audit["stop_breached"] and audit["criteria"][0]["verdict"] == "OK"
+
+
+def test_snapshot_failure_rolls_back_all_theses_and_retry_scales_once(split_scan):
+    conn, cid, days, scan = split_scan
+    assert scan(-3)["rc"] == 0
+    db_mod.upsert_thesis(conn, make_thesis_record(cid, thesis_id="parallel"))
+    before = db_mod.active_theses(conn, cid)
+    conn.execute("CREATE TRIGGER reject_snapshot BEFORE INSERT ON market_snapshots "
+                 "WHEN NEW.canonical_id='CN:600000' BEGIN SELECT RAISE(ABORT,'test failure'); END")
+    failed = scan(-2)
+    assert failed["rc"] == 1 and "test failure" in failed["stdout"]
+    assert not failed["json"]["corporate_action_adjustments"]
+    assert db_mod.latest_snapshot(conn, cid)["trade_date"] == days[-3].isoformat()
+    assert db_mod.active_theses(conn, cid) == before
+    conn.execute("DROP TRIGGER reject_snapshot")
+    assert scan(-2)["rc"] == 0
+    assert [c["stop_loss"] for c in db_mod.active_theses(conn, cid)] == [10, 10]
+    assert not scan(-2)["json"]["corporate_action_adjustments"]
+
+
+@pytest.mark.parametrize(("basis", "stop"), [(1, 45), (None, 90)])
+def test_explicit_basis_one_is_not_an_unset_basis(split_scan, capsys, cli_env, basis, stop):
+    conn, cid, _, scan = split_scan
+    state, db_path, _ = cli_env
+    assert scan(-2)["rc"] == 0
+    payload = thesis_bundle(canonical_id=cid)
+    if basis is not None:
+        payload["basis_adj_factor"] = basis
+    path = state / "card.json"
+    path.write_text(json.dumps(payload))
+    result = run_cli(capsys, "--db", str(db_path), "--state-dir", str(state), "ingest-thesis", str(path))
+    assert result["rc"] == 0 and result["json"]["stop_loss"] == stop
+    assert not scan(-2)["json"]["corporate_action_adjustments"]

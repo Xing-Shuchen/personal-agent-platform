@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -357,11 +360,17 @@ def cmd_ingest_thesis(args: argparse.Namespace) -> int:
         min_rr = float(rules.get("min_rr_ratio") or thesis_auditor.DEFAULT_MIN_RR_RATIO)
         audited = thesis_auditor.audit_thesis(bundle, min_rr_ratio=min_rr)
         record = audited["record"]
-        if record.get("basis_adj_factor") in (None, 1.0):
+        with db.transaction(conn):
             snapshot = db.latest_snapshot(conn, record["canonical_id"])
             if snapshot and snapshot.get("adj_factor"):
-                record["basis_adj_factor"] = float(snapshot["adj_factor"])
-        stored = db.upsert_thesis(conn, record)
+                factor = float(snapshot["adj_factor"])
+                if bundle.get("basis_adj_factor") is None:
+                    record["basis_adj_factor"] = factor
+                else:
+                    ratio = quant_engine.detect_adj_factor_jump(record["basis_adj_factor"], factor)
+                    if ratio is not None:
+                        record = quant_engine.rescale_thesis_prices(record, ratio, factor)
+            stored = db.upsert_thesis(conn, record)
         output = {
             "thesis_id": stored["thesis_id"],
             "canonical_id": stored["canonical_id"],
@@ -377,7 +386,7 @@ def cmd_ingest_thesis(args: argparse.Namespace) -> int:
                                        "stance": output["stance"]})
         _print_json(output, pretty=args.pretty)
         return 0
-    except (thesis_auditor.ThesisAuditError, db.LedgerError, json.JSONDecodeError) as exc:
+    except (thesis_auditor.ThesisAuditError, quant_engine.QuantError, db.LedgerError, json.JSONDecodeError) as exc:
         _print_json({"error": str(exc)}, pretty=args.pretty)
         return 1
     finally:
@@ -408,7 +417,11 @@ def cmd_close_thesis(args: argparse.Namespace) -> int:
 def cmd_close_scan(args: argparse.Namespace) -> int:
     state_dir, db_path = _resolve_state(args)
     db.ensure_state_dirs(state_dir)
-    conn = db.connect(db_path, state_dir=state_dir)
+    with closing(db.connect(db_path, state_dir=state_dir)) as conn:
+        return _scan_market(args, state_dir, conn)
+
+
+def _scan_market(args: argparse.Namespace, state_dir: Path, conn: sqlite3.Connection) -> int:
     market = args.market.upper()
     config = load_profile_config()
     params = quant_engine.QuantParams.from_config(config)
@@ -455,37 +468,6 @@ def cmd_close_scan(args: argparse.Namespace) -> int:
             errors.append({"canonical_id": canonical_id,
                            "error": f"only {len(bars)} bars (< {params.min_bars})"})
             continue
-        prev_snapshot = db.latest_snapshot(conn, canonical_id)
-        trade_date = bars[-1].trade_date
-        if prev_snapshot and prev_snapshot["trade_date"] == trade_date.isoformat():
-            prev_snapshot = _snapshot_before(conn, canonical_id, trade_date.isoformat())
-
-        # 除权除息防误报：adj_factor 跳变 → 同步折算在途逻辑卡价位（§3.1.4）。
-        curr_factor = float(bars[-1].adj_factor)
-        prev_factor = float(prev_snapshot["adj_factor"]) if prev_snapshot else None
-        ratio = quant_engine.detect_adj_factor_jump(prev_factor, curr_factor)
-        active_stop = None
-        theses = _active_theses(conn, canonical_id)
-        if ratio is not None:
-            for thesis in theses:
-                scaled = quant_engine.rescale_thesis_prices(thesis, ratio, curr_factor)
-                db.update_thesis(
-                    conn, thesis["thesis_id"],
-                    entry_low=scaled.get("entry_low"), entry_high=scaled.get("entry_high"),
-                    reference_price=scaled.get("reference_price"),
-                    target_price=scaled.get("target_price"), stop_loss=scaled.get("stop_loss"),
-                    rr_ratio=scaled.get("rr_ratio"), basis_adj_factor=curr_factor,
-                )
-                thesis.update(scaled)
-                adjustments.append({
-                    "thesis_id": thesis["thesis_id"], "canonical_id": canonical_id,
-                    "ratio": ratio, "stop_loss": scaled.get("stop_loss"),
-                    "basis_adj_factor": curr_factor,
-                })
-        stops = [float(t["stop_loss"]) for t in theses if t.get("stop_loss")]
-        if stops:
-            active_stop = max(stops)  # 最保守（最高）的有效止损线
-
         # 除权除息防误报：把前收折算到当日价格尺度（prev_hfq / curr_factor）再判定涨跌停，
         # 否则 10 转 10 之类的除权会被算成 LIMIT_DOWN。
         prev_bar = bars[-2] if len(bars) >= 2 else bars[-1]
@@ -496,24 +478,23 @@ def cmd_close_scan(args: argparse.Namespace) -> int:
         limit_status = adapter.detect_limit_status(
             canonical_id, instrument.get("name") or "", prev_close_raw, curr_bar.close_raw,
         )
-        evaluated = quant_engine.evaluate(
-            bars,
-            benchmark_bars=bench_bars or None,
-            params=params,
-            limit_status=limit_status,
-            active_thesis_stop=active_stop,
-        )
-        snapshot = dict(evaluated["snapshot"])
-        snapshot["canonical_id"] = canonical_id
-        db.upsert_snapshot(conn, snapshot)
+        try:
+            snapshot, changes, historical = _record_close(
+                conn, canonical_id, bars, bench_bars, params, limit_status,
+            )
+        except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            errors.append({"canonical_id": canonical_id, "stage": "record_close", "error": str(exc)})
+            continue
+        adjustments.extend(changes)
         flags = snapshot["signal_flags"]
         scanned.append({
             "canonical_id": canonical_id, "trade_date": snapshot["trade_date"],
             "close_raw": snapshot["close_raw"], "pct_chg": round(snapshot["pct_chg"], 4),
             "ma_regime": snapshot["ma_regime"], "limit_status": limit_status,
-            "signal_flags": flags,
+            "signal_flags": flags, "historical": historical,
         })
-        candidates.extend(signal_gate.candidates_from_snapshot(instrument, snapshot))
+        if not historical:
+            candidates.extend(signal_gate.candidates_from_snapshot(instrument, snapshot))
 
     # 公告巡检（离线/未配置源时优雅为空）。
     since = datetime.now(timezone.utc) - timedelta(days=1)
@@ -548,7 +529,7 @@ def cmd_close_scan(args: argparse.Namespace) -> int:
     _emit_paplog("close_scan", {"market": market, "scanned": len(scanned),
                                 "allowed": len(gate_result["allowed"])})
     _print_json(output, pretty=args.pretty)
-    return 0
+    return 1 if any(err.get("stage") == "record_close" for err in errors) else 0
 
 
 def _fetch_bars(adapter: Any, canonical_id: str, scan_date: date | None,
@@ -564,21 +545,49 @@ def _fetch_bars(adapter: Any, canonical_id: str, scan_date: date | None,
     return bars
 
 
-def _snapshot_before(conn: Any, canonical_id: str, trade_date: str) -> dict[str, Any] | None:
-    row = conn.execute(
-        """SELECT * FROM market_snapshots WHERE canonical_id = ? AND trade_date < ?
-           ORDER BY trade_date DESC LIMIT 1""",
-        (canonical_id, trade_date),
-    ).fetchone()
-    if row is None:
-        return None
-    result = dict(row)
-    result["signal_flags"] = json.loads(result.get("signal_flags_json") or "[]")
-    return result
-
-
-def _active_theses(conn: Any, canonical_id: str) -> list[dict[str, Any]]:
-    return db.active_theses(conn, canonical_id)
+def _record_close(
+    conn: sqlite3.Connection, canonical_id: str, bars: list[Any], bench_bars: list[Any],
+    params: quant_engine.QuantParams, limit_status: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    """Read each card's current basis under the same write lock as the snapshot."""
+    curr_factor = float(bars[-1].adj_factor)
+    if not math.isfinite(curr_factor) or curr_factor <= 0:
+        raise quant_engine.QuantError("invalid adj_factor")
+    changes = []
+    stops = []
+    with db.transaction(conn):
+        latest = db.latest_snapshot(conn, canonical_id)
+        historical = latest is not None and latest["trade_date"] > bars[-1].trade_date.isoformat()
+        # A historical bar cannot tell us which theses were active on that date.
+        # Record market data only and do not generate live alerts from backfills.
+        if not historical:
+            for thesis in db.active_theses(conn, canonical_id):
+                basis = float(thesis["basis_adj_factor"])
+                if not math.isfinite(basis) or basis <= 0:
+                    raise db.LedgerError(f"invalid basis_adj_factor on {thesis['thesis_id']}")
+                ratio = quant_engine.detect_adj_factor_jump(basis, curr_factor)
+                if ratio is not None:
+                    thesis = quant_engine.rescale_thesis_prices(thesis, ratio, curr_factor)
+                    db.update_thesis(
+                        conn, thesis["thesis_id"],
+                        **{field: thesis[field] for field in quant_engine.PRICE_FIELDS},
+                        rr_ratio=thesis["rr_ratio"], basis_adj_factor=curr_factor,
+                        kill_criteria=thesis["kill_criteria"],
+                    )
+                    changes.append({
+                        "thesis_id": thesis["thesis_id"], "canonical_id": canonical_id,
+                        "ratio": ratio, "stop_loss": thesis["stop_loss"],
+                        "basis_adj_factor": curr_factor,
+                    })
+                if thesis.get("stop_loss"):
+                    stops.append(float(thesis["stop_loss"]))
+        evaluated = quant_engine.evaluate(
+            bars, benchmark_bars=bench_bars or None, params=params, limit_status=limit_status,
+            active_thesis_stop=max(stops, default=None),
+        )
+        snapshot = dict(evaluated["snapshot"], canonical_id=canonical_id)
+        db.upsert_snapshot(conn, snapshot)
+    return snapshot, changes, historical
 
 
 # ---------------------------------------------------------------------------

@@ -19,9 +19,11 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import date, datetime
+from functools import wraps
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 AGENT_NAME = "investment-specialist"
 
@@ -131,6 +133,25 @@ def initialize(state_dir: Path | None = None, db_path: Path | None = None) -> tu
     return state, conn
 
 
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Serialize the read/modify/write cycle, leaving any outer transaction in charge."""
+    if conn.in_transaction:
+        yield
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        yield
+
+
+def _ledger_write(func):
+    @wraps(func)
+    def write(conn: sqlite3.Connection, *args: Any, **kwargs: Any):
+        with transaction(conn):
+            return func(conn, *args, **kwargs)
+    return write
+
+
 def _json_dumps(value: Any) -> str:
     return json.dumps(value if value is not None else [], ensure_ascii=False)
 
@@ -161,6 +182,7 @@ def split_canonical_id(canonical_id: str) -> tuple[str, str]:
     return market, symbol
 
 
+@_ledger_write
 def upsert_instrument(
     conn: sqlite3.Connection,
     canonical_id: str,
@@ -214,7 +236,6 @@ def upsert_instrument(
             (name, sector, benchmark_id, currency, tier, avg_cost, shares, now,
              canonical_id),
         )
-    conn.commit()
     row = conn.execute(
         "SELECT * FROM instruments WHERE canonical_id = ?", (canonical_id,)
     ).fetchone()
@@ -426,6 +447,7 @@ _SNAPSHOT_FIELDS = (
 )
 
 
+@_ledger_write
 def upsert_snapshot(conn: sqlite3.Connection, snapshot: dict[str, Any], *, now: str | None = None) -> None:
     missing = [key for key in ("canonical_id", "trade_date", "close_raw", "close_qfq", "pct_chg")
                if snapshot.get(key) is None]
@@ -456,7 +478,6 @@ def upsert_snapshot(conn: sqlite3.Connection, snapshot: dict[str, Any], *, now: 
               created_at=excluded.created_at""",
         (*[values[key] for key in _SNAPSHOT_FIELDS], now or now_iso()),
     )
-    conn.commit()
 
 
 def latest_snapshot(conn: sqlite3.Connection, canonical_id: str) -> dict[str, Any] | None:
@@ -584,6 +605,7 @@ def thesis_id_for(canonical_id: str, as_of: str) -> str:
     return f"THESIS-{market}{compact}-{day}"
 
 
+@_ledger_write
 def upsert_thesis(conn: sqlite3.Connection, record: dict[str, Any], *, now: str | None = None) -> dict[str, Any]:
     now = now or now_iso()
     for key in ("thesis_id", "canonical_id", "stance", "reference_price", "bull_thesis"):
@@ -597,6 +619,8 @@ def upsert_thesis(conn: sqlite3.Connection, record: dict[str, Any], *, now: str 
     kill_criteria = record.get("kill_criteria")
     if kill_criteria is None:
         kill_criteria = record.get("kill_criteria_json") or []
+    if isinstance(kill_criteria, str):
+        kill_criteria = json.loads(kill_criteria)
     conn.execute(
         f"""INSERT INTO investment_theses ({", ".join(_THESIS_FIELDS)}, created_at, updated_at, last_audited_at)
             VALUES ({", ".join('?' for _ in _THESIS_FIELDS)}, ?, ?, ?)
@@ -622,7 +646,6 @@ def upsert_thesis(conn: sqlite3.Connection, record: dict[str, Any], *, now: str 
             now, now, record.get("last_audited_at"),
         ),
     )
-    conn.commit()
     return thesis_to_dict(conn.execute(
         "SELECT * FROM investment_theses WHERE thesis_id = ?", (record["thesis_id"],)
     ).fetchone())
@@ -648,9 +671,12 @@ def active_theses(conn: sqlite3.Connection, canonical_id: str | None = None) -> 
     return [thesis_to_dict(row) for row in rows]
 
 
+@_ledger_write
 def update_thesis(conn: sqlite3.Connection, thesis_id: str, *, now: str | None = None, **fields: Any) -> None:
     if not fields:
         return
+    if "kill_criteria" in fields:
+        fields["kill_criteria_json"] = _json_dumps(fields.pop("kill_criteria"))
     allowed = {"status", "stance", "reference_price", "entry_low", "entry_high",
                "target_price", "stop_loss", "rr_ratio", "basis_adj_factor",
                "last_audited_at", "kill_criteria_json"}
@@ -662,7 +688,6 @@ def update_thesis(conn: sqlite3.Connection, thesis_id: str, *, now: str | None =
         f"UPDATE investment_theses SET {assignments}, updated_at = ? WHERE thesis_id = ?",
         (*[fields[key] for key in sorted(fields)], now or now_iso(), thesis_id),
     )
-    conn.commit()
 
 
 # ---------------------------------------------------------------------------

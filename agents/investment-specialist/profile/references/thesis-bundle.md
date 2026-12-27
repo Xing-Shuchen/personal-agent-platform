@@ -51,7 +51,7 @@ Criteria 可核验性全部由代码强制，会话侧的任何"我觉得可以"
 | `entry_low` / `entry_high` | 否 | 入场区间（原币）；MidEntry = `(entry_low + entry_high) / 2` |
 | `target_price` | LONG/WATCH_PULLBACK 必填 | 目标价 |
 | `stop_loss` | LONG/WATCH_PULLBACK/HOLD 必填 | 止损价，必须 `> 0` |
-| `basis_adj_factor` | 否 | 建卡时复权因子，缺省 `1.0`；除权除息时由代码同步折算价位 |
+| `basis_adj_factor` | 否 | 卡片报价对应的复权因子。省略时采用最新快照因子（无快照时用 `1.0`）。显式基准不同则同步折算全部价位和 `price_close_below` 规则。早于最新快照的补扫只写历史行情，不修改在途卡片 |
 | `bull_thesis` | 是 | 核心预期差逻辑；`AVOID` 时写核心看空/回避理由 |
 | `red_team_premortem` | 是 | **不少于 3 条**独立反方死因推演（数组，或每条一行的文本）；空或不足 3 条直接拒绝入库 |
 | `kill_criteria` | 是 | **至少 1 条**机器/周审可核验规则，类型见下 |

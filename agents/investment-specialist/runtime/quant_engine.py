@@ -11,6 +11,7 @@ RSI、成交量 Z-Score、相对基准超额收益、52 周回撤、除权折算
 
 from __future__ import annotations
 
+import math
 import statistics
 from dataclasses import dataclass
 from datetime import date
@@ -141,13 +142,27 @@ def detect_adj_factor_jump(
     return ratio
 
 
+PRICE_FIELDS = ("entry_low", "entry_high", "reference_price", "target_price", "stop_loss")
+
+
 def rescale_thesis_prices(thesis: dict[str, Any], ratio: float, curr_adj_factor: float) -> dict[str, Any]:
     """Scale all price anchors of a thesis by the corporate-action ratio."""
+    if not all(math.isfinite(v) and v > 0 for v in (ratio, curr_adj_factor)):
+        raise QuantError("price ratio and adjustment factor must be finite and positive")
     scaled = dict(thesis)
-    for field in ("entry_low", "entry_high", "reference_price", "target_price", "stop_loss"):
+    for field in PRICE_FIELDS:
         value = thesis.get(field)
         if value is not None:
             scaled[field] = round(float(value) * ratio, 6)
+    if "kill_criteria" in thesis:
+        rules = []
+        for rule in thesis["kill_criteria"]:
+            copied = dict(rule)
+            if copied.get("type") == "price_close_below":
+                copied["value"] = round(float(copied["value"]) * ratio, 6)
+            rules.append(copied)
+        scaled["kill_criteria"] = rules
+        scaled.pop("kill_criteria_json", None)  # raw database representation is now obsolete
     scaled["basis_adj_factor"] = curr_adj_factor
     mid = mid_entry(scaled)
     if scaled.get("target_price") is not None and mid is not None and scaled.get("stop_loss"):
