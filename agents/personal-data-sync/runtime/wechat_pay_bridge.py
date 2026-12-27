@@ -339,6 +339,8 @@ def ingest_wechat_pay_archive(
         "status": "ok",
         "archive_path": str(src_path),
         "lines_scanned": 0,
+        "malformed_lines": 0,
+        "partial_tail": False,
         "matched": 0,
         "inserted": 0,
         "duplicates": 0,
@@ -350,33 +352,40 @@ def ingest_wechat_pay_archive(
         return stats
 
     source_id = "wechat_archivist_pay"
-    st = src_path.stat()
-    inode = int(st.st_ino)
-    file_size = int(st.st_size)
-
-    start_offset = 0
-    if not reset_cursor:
-        cursor_row = db.get_sync_cursor(conn, source_id)
-        if cursor_row and cursor_row.get("cursor_value"):
-            try:
-                cur = json.loads(str(cursor_row["cursor_value"]))
-                if int(cur.get("inode", -1)) == inode and int(cur.get("byte_offset", 0)) <= file_size:
-                    start_offset = int(cur["byte_offset"])
-            except (json.JSONDecodeError, TypeError, ValueError):
-                start_offset = 0
-
     aliases = _load_aliases(layout)
 
     with src_path.open("rb") as fh:
-        fh.seek(start_offset)
+        st = os.fstat(fh.fileno())
+        inode = st.st_ino
+        cursor = None if reset_cursor else db.get_sync_cursor(conn, source_id)
+        if cursor and cursor.get("cursor_value"):
+            try:
+                saved = json.loads(cursor["cursor_value"])
+                offset = int(saved["byte_offset"])
+                if int(saved["inode"]) == inode and 0 < offset <= st.st_size:
+                    # Older collectors could leave the checkpoint in a partial
+                    # record. Replay rather than starting in the middle of UTF-8.
+                    fh.seek(offset - 1)
+                    if fh.read(1) != b"\n":
+                        fh.seek(0)
+            except (KeyError, TypeError, ValueError):
+                fh.seek(0)
         while True:
+            end_offset = fh.tell()
             raw_line = fh.readline()
             if not raw_line:
                 break
+            if not raw_line.endswith(b"\n"):
+                stats["partial_tail"] = True
+                break
             stats["lines_scanned"] += 1
             try:
-                rec = json.loads(raw_line.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
+                rec = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                stats["malformed_lines"] += 1
+                continue
+            if not isinstance(rec, dict):
+                stats["malformed_lines"] += 1
                 continue
 
             text = decode_message_content(rec.get("message_content"))
@@ -436,8 +445,6 @@ def ingest_wechat_pay_archive(
                 stats["inserted"] += 1
             else:
                 stats["duplicates"] += 1
-
-        end_offset = fh.tell()
 
     stats["byte_offset"] = end_offset
     new_cursor = json.dumps({"inode": inode, "byte_offset": end_offset}, ensure_ascii=False)
