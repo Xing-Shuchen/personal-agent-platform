@@ -227,6 +227,27 @@ def _prepare_claims(raw_claims: Any) -> list[tuple[str, dict[str, Any], dict[str
     return prepared
 
 
+def _refresh_later_claims(
+    conn: sqlite3.Connection, changed: dict[str, Any], others: list[dict[str, Any]],
+    options: dict[str, Any], *, removed: bool = False,
+) -> None:
+    """Recompute only dependent, already published verdicts. Do not replay their alerts."""
+    origin = consensus_delta.effective_time(changed)
+    if origin is None:
+        return
+    end = origin + timedelta(days=options["lookback_days"])
+    records = others if removed else [*others, changed]
+    for later in others:
+        stamp = consensus_delta.effective_time(later)
+        if stamp is None or not origin < stamp <= end or not consensus_delta.fy_forecasts(later):
+            continue
+        verdict = consensus_delta.judge(later, records, **options)
+        conn.execute(
+            "UPDATE report_claims SET compared_fy_year=?, eps_delta_pct=?, delta_verdict=? WHERE claim_id=?",
+            (verdict["compared_fy_year"], verdict["eps_delta_pct"], verdict["delta_verdict"], later["claim_id"]),
+        )
+
+
 def cmd_ingest_claims(args: argparse.Namespace) -> int:
     state_dir, db_path = _resolve_state(args)
     conn = db.connect(db_path, state_dir=state_dir)
@@ -236,15 +257,24 @@ def cmd_ingest_claims(args: argparse.Namespace) -> int:
             raise db.LedgerError("bundle must be a JSON object with doc_id")
         doc_id = str(bundle["doc_id"])
         prepared = _prepare_claims(bundle.get("claims"))
-        consensus_config = load_profile_config().get("consensus") or {}
+        config = load_profile_config().get("consensus") or {}
+        options = {
+            "now": datetime.now(timezone.utc),
+            "lookback_days": int(config.get("lookback_days", consensus_delta.LOOKBACK_DAYS_DEFAULT)),
+            "upgrade_pct": float(config.get("upgrade_pct", consensus_delta.UPGRADE_PCT)),
+            "downgrade_pct": float(config.get("downgrade_pct", consensus_delta.DOWNGRADE_PCT)),
+            "inline_band_pct": float(config.get("inline_band_pct", consensus_delta.INLINE_BAND_PCT)),
+            "jaccard_floor": float(config.get("narrative_jaccard_floor", consensus_delta.NARRATIVE_JACCARD_FLOOR)),
+        }
         watchlist = db.load_watchlist(state_dir)
-        now = datetime.now().astimezone()
         results: list[dict[str, Any]] = []
         candidates: list[signal_gate.SignalCandidate] = []
         with _publish_document(conn, state_dir, doc_id) as document:
             # A corrected bundle replaces the published document. Preserve IDs
             # for retained symbols and retire claims omitted from the revision.
             symbols = [cid for cid, _, _ in prepared]
+            removed = {r[0] for r in conn.execute("SELECT canonical_id FROM report_claims WHERE doc_id = ?",
+                                                  (doc_id,))} - set(symbols)
             marks = ", ".join("?" for _ in symbols)
             conn.execute(f"DELETE FROM report_claims WHERE doc_id = ? AND canonical_id NOT IN ({marks})",
                          (doc_id, *symbols))
@@ -258,22 +288,15 @@ def cmd_ingest_claims(args: argparse.Namespace) -> int:
                     "canonical_id": canonical_id,
                     "institution": document.get("institution") or "",
                     "published_at": document.get("published_at"),
+                    "created_at": document.get("ingested_at"),
                     "catalyst_tags": raw_claim.get("catalyst_tags") or [],
                     "catalysts": raw_claim.get("catalysts") or [],
                     **columns,
                 }
-                since = (now - timedelta(
-                    days=int(consensus_config.get("lookback_days") or consensus_delta.LOOKBACK_DAYS_DEFAULT)
-                )).isoformat()
-                priors = db.recent_claims(conn, canonical_id, since_iso=since, exclude_doc_id=doc_id)
-                verdict = consensus_delta.judge(
-                    new_claim, priors,
-                    upgrade_pct=float(consensus_config.get("upgrade_pct") or consensus_delta.UPGRADE_PCT),
-                    downgrade_pct=float(consensus_config.get("downgrade_pct") or consensus_delta.DOWNGRADE_PCT),
-                    inline_band_pct=float(consensus_config.get("inline_band_pct") or consensus_delta.INLINE_BAND_PCT),
-                    jaccard_floor=float(consensus_config.get("narrative_jaccard_floor")
-                                        or consensus_delta.NARRATIVE_JACCARD_FLOOR),
-                )
+                # Apply the publication window before any limit: a large later
+                # batch must not crowd older, eligible peers out of a backfill.
+                priors = db.recent_claims(conn, canonical_id, exclude_doc_id=doc_id, limit=None)
+                verdict = consensus_delta.judge(new_claim, priors, **options)
                 record = {
                     "doc_id": doc_id,
                     "canonical_id": canonical_id,
@@ -298,6 +321,7 @@ def cmd_ingest_claims(args: argparse.Namespace) -> int:
                     "compared_fy_year": verdict["compared_fy_year"],
                     "baseline_eps": verdict["baseline_eps"],
                     "baseline_kind": verdict["baseline_kind"],
+                    "baseline_basis": verdict["baseline_basis"],
                     "eps_delta_pct": verdict["eps_delta_pct"],
                     "narrative_jaccard": verdict["narrative_jaccard"],
                     "delta_verdict": verdict["delta_verdict"],
@@ -305,6 +329,10 @@ def cmd_ingest_claims(args: argparse.Namespace) -> int:
                 }
                 results.append(claim_result)
                 candidates.append(signal_gate.candidate_from_claim(instrument, claim_result))
+                _refresh_later_claims(conn, new_claim, priors, options)
+            for cid in removed:
+                priors = db.recent_claims(conn, cid, exclude_doc_id=doc_id, limit=None)
+                _refresh_later_claims(conn, document, priors, options, removed=True)
         gate_result = signal_gate.evaluate(conn, candidates) if candidates else None
         output = {
             "doc_id": doc_id,

@@ -1520,3 +1520,54 @@ def test_legacy_partial_claims_are_not_consensus_inputs(conn, status):
     db_mod.insert_source_document(conn, {"doc_id": "sample", "source_channel": "rss_feed", "ingest_status": status})
     db_mod.insert_claim(conn, {"doc_id": "sample", "canonical_id": "CN:600000", "fy1_year": 2028, "fy1_eps_est": 10})
     assert not db_mod.recent_claims(conn, "CN:600000")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_backfilled_claims_match_chronological_consensus_and_revisions(report_ledger, reverse):
+    conn, _, publish = report_ledger
+    cid = "CN:600000"
+    reports = [("first", 1, "2019-08-01T00:00:00Z"), ("middle", 2, "2019-08-04T00:00:00Z"),
+               ("last", 1.5, "2019-08-11T00:00:00Z")]
+    for doc_id, eps, stamp in reports[::-1] if reverse else reports:
+        result = publish(doc_id, [_report_claim(cid, eps)], published=stamp)
+        assert result["rc"] == 0
+        if reverse and doc_id == "middle":
+            assert result["json"]["claims"][0]["baseline_kind"] == "none"
+
+    def stored():
+        return {r["doc_id"]: (r["delta_verdict"], r["eps_delta_pct"]) for r in db_mod.recent_claims(conn, cid)}
+    assert stored() == {"first": ("INITIATION", None), "middle": ("UPGRADE", 100.0),
+                        "last": ("DOWNGRADE", -25.0)}
+    result = publish("middle", [_report_claim(cid, 1.25)])
+    assert result["json"]["claims"][0]["baseline_basis"] == "first"
+    assert stored()["last"] == ("UPGRADE", 20.0)
+    assert publish("middle", [_report_claim("CN:600001")])["rc"] == 0
+    assert stored()["last"] == ("UPGRADE", 50.0)
+
+
+def test_consensus_keeps_future_peers_out_of_median_and_narrative():
+    now = datetime(2026, 8, 15, tzinfo=timezone.utc)
+    focus = {"doc_id": "focus", "published_at": "2020-08-04T10:00:00+08:00",
+             "fy1_year": 2028, "fy1_eps_est": 2, "catalyst_tags": ["旧主题"]}
+    prior = dict(focus, doc_id="prior", published_at="2020-08-04T01:59:59Z")
+    future = dict(focus, doc_id="future", published_at="2020-08-04T03:00:00Z",
+                  fy1_eps_est=50, catalyst_tags=["未来主题"])
+    equal = dict(future, doc_id="tie", published_at="2020-08-04T02:00:00")
+    expired = dict(future, doc_id="expired", published_at="2020-08-02T01:59:59Z")
+    unknown = dict(future, doc_id="unknown", published_at=None)
+    for candidates in ([prior, future, equal, expired, unknown], [unknown, expired, equal, future, prior]):
+        result = cd_mod.judge(focus, candidates, now=now, lookback_days=2)
+        assert result["baseline_basis"] == "median-of-1"
+        assert result["baseline_eps"] == 2 and result["narrative_jaccard"] == 1
+        assert result["delta_verdict"] == "INLINE"
+
+
+def test_consensus_orders_by_utc_and_handles_missing_publication_dates():
+    now = datetime(2024, 9, 6)
+    focus = {"institution": "甲", "created_at": "2024-09-04T00:00:00Z"}
+    a = dict(institution="甲", fy1_year=2028, fy1_eps_est=3, doc_id="a",
+             published_at="2024-09-04T06:10:00+08:00")
+    b = dict(a, doc_id="b", published_at=None, created_at="2024-09-03T23:00:00")
+    c = dict(a, doc_id="c", published_at="2024-09-04T01:30:00Z")
+    assert cd_mod.pick_baseline(focus, [a, b, c], 2028, now=now)["basis"] == "b"
+    assert cd_mod.pick_baseline({"institution": "甲"}, [a, b, c], 2028, now=now)["basis"] == "c"

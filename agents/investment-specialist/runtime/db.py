@@ -568,7 +568,7 @@ def recent_claims(
     *,
     since_iso: str | None = None,
     exclude_doc_id: str | None = None,
-    limit: int = 200,
+    limit: int | None = 200,
 ) -> list[dict[str, Any]]:
     sql = """SELECT c.*, d.institution AS institution, d.published_at AS published_at
              FROM report_claims c
@@ -581,8 +581,10 @@ def recent_claims(
     if exclude_doc_id:
         sql += " AND c.doc_id != ?"
         params.append(exclude_doc_id)
-    sql += " ORDER BY c.created_at DESC, c.claim_id DESC LIMIT ?"
-    params.append(limit)
+    sql += " ORDER BY c.created_at DESC, c.claim_id DESC"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
     return [claim_to_dict(row) for row in conn.execute(sql, params)]
 
 

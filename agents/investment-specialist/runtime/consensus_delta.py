@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 import statistics
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
 LOOKBACK_DAYS_DEFAULT = 180
@@ -82,20 +82,38 @@ def jaccard(a: Iterable[str], b: Iterable[str]) -> float:
     return len(set_a & set_b) / len(union)
 
 
-def _published_or_created(claim: dict[str, Any]) -> str | None:
-    return claim.get("published_at") or claim.get("created_at")
-
-
 def _parse_ts(value: Any) -> datetime | None:
-    if not isinstance(value, str):
-        return None
     try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if not isinstance(value, datetime):
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.astimezone()
-    return parsed
+
+
+def effective_time(claim: dict[str, Any]) -> datetime | None:
+    return _parse_ts(claim.get("published_at")) or _parse_ts(claim.get("created_at"))
+
+
+def _eligible_priors(
+    new_claim: dict[str, Any], priors: Sequence[dict[str, Any]], year: int,
+    now: datetime | None, lookback_days: int,
+) -> list[dict[str, Any]]:
+    end = effective_time(new_claim) or _parse_ts(now) or datetime.now(timezone.utc)
+    start = end - timedelta(days=lookback_days)
+    eligible = []
+    for prior in priors:
+        if new_claim.get("doc_id") and prior.get("doc_id") == new_claim["doc_id"]:
+            continue
+        stamp = effective_time(prior)
+        if stamp is not None and start <= stamp < end and year in fy_forecasts(prior):
+            eligible.append((stamp, str(prior.get("doc_id") or ""), prior))
+    eligible.sort(key=lambda item: item[:2])
+    return [item[2] for item in eligible]
 
 
 def pick_baseline(
@@ -111,17 +129,10 @@ def pick_baseline(
     优先级：同机构近 ``lookback_days`` 天前次研报 → 近 ``lookback_days`` 天
     全市场同年份预测中位数 → 无基准（INITIATION）。
     """
-    now = now or datetime.now().astimezone()
-    cutoff = now - timedelta(days=lookback_days)
+    return _baseline(new_claim, _eligible_priors(new_claim, priors, year, now, lookback_days), year)
 
-    def is_fresh(claim: dict[str, Any]) -> bool:
-        stamp = _parse_ts(_published_or_created(claim))
-        return stamp is None or stamp >= cutoff
 
-    fresh = [
-        claim for claim in priors
-        if year in fy_forecasts(claim) and is_fresh(claim)
-    ]
+def _baseline(new_claim: dict[str, Any], fresh: list[dict[str, Any]], year: int) -> dict[str, Any]:
     if not fresh:
         return {"kind": "none", "eps": None, "basis": None}
     new_institution = (new_claim.get("institution") or "").strip()
@@ -131,7 +142,7 @@ def pick_baseline(
             if (claim.get("institution") or "").strip() == new_institution
         ]
         if same_house:
-            latest = max(same_house, key=lambda claim: _published_or_created(claim) or "")
+            latest = same_house[-1]
             return {
                 "kind": "same_institution",
                 "eps": fy_forecasts(latest)[year],
@@ -171,7 +182,8 @@ def judge(
     if new_eps is None:
         raise ConsensusError(f"new claim has no EPS estimate for aligned year {year}")
 
-    baseline = pick_baseline(new_claim, priors, year, now=now, lookback_days=lookback_days)
+    fresh = _eligible_priors(new_claim, priors, year, now, lookback_days)
+    baseline = _baseline(new_claim, fresh, year)
     result: dict[str, Any] = {
         "compared_fy_year": year,
         "new_eps": new_eps,
@@ -188,33 +200,16 @@ def judge(
     delta_pct = (new_eps - baseline["eps"]) / abs(baseline["eps"]) * 100.0
     result["eps_delta_pct"] = round(delta_pct, 4)
 
-    overlap = None
-    if baseline.get("kind") != "none":
-        prior_for_narrative = _nearest_prior(new_claim, priors, year)
-        if prior_for_narrative is not None:
-            overlap = jaccard(narrative_tokens(new_claim), narrative_tokens(prior_for_narrative))
-            result["narrative_jaccard"] = round(overlap, 4)
+    overlap = jaccard(narrative_tokens(new_claim), narrative_tokens(fresh[-1]))
+    result["narrative_jaccard"] = round(overlap, 4)
 
     if delta_pct >= upgrade_pct:
         result["delta_verdict"] = "UPGRADE"
     elif delta_pct <= downgrade_pct:
         result["delta_verdict"] = "DOWNGRADE"
-    elif (abs(delta_pct) <= inline_band_pct and overlap is not None
-            and overlap < jaccard_floor):
+    elif (abs(delta_pct) <= inline_band_pct and overlap < jaccard_floor):
         # 数字没动、故事换了：老逻辑是否未兑现、悄悄换叙事？
         result["delta_verdict"] = "NARRATIVE_SHIFT"
     else:
         result["delta_verdict"] = "INLINE"
     return result
-
-
-def _nearest_prior(
-    new_claim: dict[str, Any], priors: Sequence[dict[str, Any]], year: int
-) -> dict[str, Any] | None:
-    """The most recent prior claim carrying a forecast for ``year`` (for narrative diff)."""
-    candidates = [claim for claim in priors if year in fy_forecasts(claim)]
-    if not candidates:
-        candidates = list(priors)
-    if not candidates:
-        return None
-    return max(candidates, key=lambda claim: _published_or_created(claim) or "")
