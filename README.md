@@ -48,7 +48,9 @@ python3 scripts/install_agents.py --list-only
 python3 scripts/install_agents.py --apply --openclaw-home "$HOME/.openclaw"
 ```
 
-The installer only copies skills for enabled agents. It does not create OpenClaw agents, credentials, automations, or scheduled jobs.
+The installer only manages skills for enabled agents. It does not create OpenClaw agents, credentials, automations, or scheduled jobs. Both `--list-only` and the default dry run show per-file changes. On `--apply`, each workspace records the installed paths, SHA-256 digests and modes in `.pap-skills.json`. Identical files from an earlier installation can be adopted. Only unchanged managed files are updated or retired.
+
+A conflict blocks that workspace and makes `--apply` return a nonzero status. Back up local edits, then restore the previous installed version or merge the edits and put the desired version in place. Move unrelated conflicting files out of the managed path. Preview again before applying. Files absent from both the receipt and the new release are left alone.
 
 ## Local configuration
 

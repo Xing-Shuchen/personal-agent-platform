@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install PAP agent skills into their OpenClaw agent workspaces.
 
-Reads each ``agents/*/agent.yaml`` and merges its skills into that agent's
+Reads each ``agents/*/agent.yaml`` and tracks its installed files in that agent's
 existing OpenClaw workspace. Workspace profile files remain OpenClaw-owned.
 Job declarations remain owned by ``pap tick``; this installer intentionally
 creates no OpenClaw automations or cron jobs.
@@ -17,14 +17,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pap.routing import resolve_route  # noqa: E402
+from pap.skill_install import sync_skills  # noqa: E402
 from pap.spec import AgentSpec, load_platform  # noqa: E402
+
 
 def _real_home() -> str:
     """True user home even when $HOME is redirected (cron, daemons, sandboxes)."""
@@ -63,23 +64,29 @@ def plan_jobs(spec: AgentSpec) -> list[dict]:
     return plan
 
 
-def plan_skill_copies(spec: AgentSpec, root: Path, workspace_dir: Path) -> list[dict]:
-    """Install each PAP skill into its corresponding OpenClaw workspace."""
-    src_root = root / "agents" / spec.name / "profile" / "skills"
-    plans = []
-    if src_root.is_dir():
-        for skill_dir in sorted(src_root.iterdir()):
-            if (skill_dir / "SKILL.md").is_file():
-                plans.append({
-                    "name": skill_dir.name,
-                    "src": str(skill_dir),
-                    "dst": str(workspace_dir / "skills" / skill_dir.name),
-                })
-    return plans
+def _install(spec: AgentSpec, root: Path, workspace: Path, *, apply: bool) -> bool:
+    source = root / "agents" / spec.name / "profile" / "skills"
+    try:
+        changes = sync_skills(source, workspace, apply=apply)
+    except (ValueError, OSError) as exc:
+        print(f"[{spec.name}] ERROR: {exc}", file=sys.stderr)
+        return False
+    conflict = any(change.action == "conflict" for change in changes)
+    prefix = "BLOCKED " if conflict else "" if apply else "DRY-RUN "
+    for change in changes:
+        reason = f" ({change.reason})" if change.reason else ""
+        print(f"[{spec.name}] {prefix}{change.action} skills/{change.name}{reason}")
+    if not changes:
+        print(f"[{spec.name}] skills up to date")
+    if conflict and apply:
+        print(f"[{spec.name}] local conflicts, workspace left unchanged", file=sys.stderr)
+        return False
+    return True
 
 
 def cmd_list(specs: list[AgentSpec], root: Path, openclaw_home: Path) -> int:
     print(f"OpenClaw home: {openclaw_home}")
+    ok = True
     for spec in specs:
         print(f"\nagent: {spec.name}  (enabled={spec.enabled}, proactive={spec.proactive_enabled})")
         workspace_dir = openclaw_workspace_dir(openclaw_home, spec.name)
@@ -93,9 +100,9 @@ def cmd_list(specs: list[AgentSpec], root: Path, openclaw_home: Path) -> int:
         if not spec.enabled:
             print("  skill install skipped until enabled in var/config/agents.yaml")
             continue
-        for sk in plan_skill_copies(spec, root, workspace_dir):
-            print(f"  skill install: {sk['src']} -> {sk['dst']}")
-    return 0
+        if not _install(spec, root, workspace_dir, apply=False):
+            ok = False
+    return 0 if ok else 1
 
 
 def cmd_apply(specs: list[AgentSpec], root: Path, openclaw_home: Path, dry_run: bool) -> int:
@@ -110,22 +117,15 @@ def cmd_apply(specs: list[AgentSpec], root: Path, openclaw_home: Path, dry_run: 
             print(f"ERROR: OpenClaw workspace dir not found: {workspace_dir}", file=sys.stderr)
             return 1
 
+    ok = True
     for spec in specs:
-        if not spec.enabled:
-            continue
-        workspace_dir = workspace_dirs[spec.name]
-        # Merge skills into the agent-specific workspace; do not overwrite
-        # OpenClaw-owned workspace profile files.
-        for sk in plan_skill_copies(spec, root, workspace_dir):
-            print(f"[{spec.name}] {'DRY-RUN ' if dry_run else ''}skill install: "
-                  f"{sk['name']} -> {sk['dst']}")
-            if not dry_run:
-                shutil.copytree(sk["src"], sk["dst"], dirs_exist_ok=True)
+        if spec.enabled and not _install(spec, root, workspace_dirs[spec.name], apply=not dry_run):
+            ok = False
 
     if dry_run:
         print("\nDry run only. Re-run with --apply to write changes.")
     print("Scheduling remains platform-owned. Configure one system cron entry for `pap tick`.")
-    return 0
+    return 0 if ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
