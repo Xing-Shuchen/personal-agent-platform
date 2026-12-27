@@ -149,41 +149,13 @@ class PDSMCPToolbox:
 
         sconn = db.connect_search(self.layout.search_db, read_only=True)
         try:
-            # 1. BM25 FTS5 candidates
-            tokens = re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]", query)
-            bm25_scores: dict[str, float] = {}
-            if tokens:
-                fts_q = " OR ".join(f'"{t}"' for t in tokens[:16])
-                try:
-                    fts_rows = sconn.execute(
-                        """
-                        SELECT record_id, bm25(records_fts) AS score
-                        FROM records_fts
-                        WHERE records_fts MATCH ?
-                        ORDER BY score ASC
-                        LIMIT 100
-                        """,
-                        (fts_q,),
-                    ).fetchall()
-                    for r in fts_rows:
-                        # SQLite bm25 is negative (more negative = better)
-                        bm25_scores[r["record_id"]] = 1.0 / (1.0 + max(0.0, -float(r["score"])) * 0.1)
-                        bm25_scores[r["record_id"]] = max(0.0, -float(r["score"]))
-                except sqlite3.OperationalError:
-                    pass
-
-            # Normalize BM25
-            max_bm = max(bm25_scores.values()) if bm25_scores else 1.0
-            if max_bm <= 0:
-                max_bm = 1.0
-
-            # 2. Vector similarity over filtered domain/date/sensitivity
-            q_vec = db.compute_hashed_embedding(query)
-            where = ["1=1"]
-            params: list[Any] = []
+            # Both indexes carry the same filter columns. Restrict lexical
+            # hits before ranking so out-of-window rows cannot displace them.
+            allowed = [level for level, rank in SENSITIVITY_RANK.items() if rank <= max_allowed_rank]
+            where = [f"sensitivity IN ({','.join('?' for _ in allowed)})"]
+            params: list[Any] = list(allowed)
             if domains:
-                placeholders = ",".join("?" for _ in domains)
-                where.append(f"domain IN ({placeholders})")
+                where.append(f"domain IN ({','.join('?' for _ in domains)})")
                 params.extend(domains)
             if date_from:
                 where.append("logical_date >= ?")
@@ -191,16 +163,29 @@ class PDSMCPToolbox:
             if date_to:
                 where.append("logical_date <= ?")
                 params.append(date_to)
+            filters = " AND ".join(where)
 
+            tokens = re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]", query)
+            bm25_scores: dict[str, float] = {}
+            if tokens:
+                fts_q = " OR ".join(f'"{t}"' for t in tokens[:16])
+                fts_rows = sconn.execute(
+                    f"""SELECT record_id, bm25(records_fts) AS score FROM records_fts
+                        WHERE records_fts MATCH ? AND {filters}
+                        ORDER BY score ASC, record_id LIMIT 100""",
+                    (fts_q, *params),
+                )
+                bm25_scores = {r["record_id"]: max(0.0, -float(r["score"])) for r in fts_rows}
+            max_bm = max(bm25_scores.values(), default=0.0) or 1.0
+
+            q_vec = db.compute_hashed_embedding(query)
             vec_rows = sconn.execute(
-                f"SELECT * FROM records_vec WHERE {' AND '.join(where)}",
+                f"SELECT * FROM records_vec WHERE {filters}",
                 params,
             ).fetchall()
 
             scored: list[tuple[float, dict[str, Any]]] = []
             for r in vec_rows:
-                if SENSITIVITY_RANK.get(r["sensitivity"], 99) > max_allowed_rank:
-                    continue
                 v = json.loads(r["vec_json"])
                 cos = max(0.0, db.cosine_similarity(q_vec, v))
                 bm = bm25_scores.get(r["record_id"], 0.0) / max_bm

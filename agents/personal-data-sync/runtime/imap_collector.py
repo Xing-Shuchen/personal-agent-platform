@@ -415,7 +415,9 @@ def _sync_single_folder(
 
 def _combined_status(parts: list[dict[str, Any]]) -> str:
     states = {part["status"] for part in parts}
-    if not states or states <= {"ok", "dry_run"}:
+    if not states:
+        return "unconfigured"
+    if states <= {"ok", "dry_run"}:
         return "ok"
     if states == {"skipped_backoff"}:
         return "skipped_backoff"

@@ -431,3 +431,64 @@ def test_configured_ingest_rules_load_on_all_supported_python_versions(tmp_path)
     path.write_text("[[invalid")
     with pytest.raises(ValueError):
         security.SecretScanner(path)
+
+
+def test_freebusy_is_half_open_and_untimed_reminders_do_not_block_time(store):
+    events = (_event("earlier", "DTSTART:20261215T090000\nDURATION:PT1H")
+              + _event("later", "DTSTART:20261215T110000\nDURATION:PT1H")
+              + _event("instant", "DTSTART:20261215T100000\nSUMMARY:Reminder")
+              + _event("mark", "DTSTART:20261215T103000\nDURATION:PT0S"))
+    _calendar(store, events)
+    assert not _busy(store, "2026-12-15T10:00", "2026-12-15T11:00")
+    assert len(_busy(store, "2026-12-15T09:59", "2026-12-15T11:01")) == 2
+    calendar = import_module(f"{runtime}.calendar_events")
+    schema = import_module(f"{runtime}.schema")
+    items = calendar.occurrences(store[1], schema.parse_iso_datetime("2026-12-15T10:00"),
+                                 schema.parse_iso_datetime("2026-12-15T11:00"))
+    assert len(items) == 2  # zero-duration entries are still visible in snapshots
+
+
+@pytest.mark.parametrize("excluded", [("notes", "2026-06-15", "L1"), ("thoughts", "2026-06-14", "L1"),
+                                      ("thoughts", "2026-06-16", "L1"), ("thoughts", "2026-06-15", "unknown")])
+def test_lexical_search_filters_before_rank_cutoff_and_normalization(store, excluded):
+    layout = store[0]
+    search = db.connect_search(layout.search_db)
+    try:
+        def add(rid, fields, text):
+            row = (rid, *fields)
+            search.execute("INSERT INTO records_fts VALUES(?,?,?,?,?,?)", (*row, rid, text))
+            search.execute("INSERT INTO records_vec VALUES(?,?,?,?,?,?,?,?)",
+                           (*row, 1, rid, text, json.dumps(db.compute_hashed_embedding(text))))
+        add("visible", ("thoughts", "2026-06-15", "L1"), "café long description")
+        for n in range(105):
+            add(f"hidden-{n}", excluded, "cafe cafe cafe")
+        search.commit()
+    finally:
+        search.close()
+    tools = import_module(f"{runtime}.mcp_tools").PDSMCPToolbox(layout)
+    hit, = tools.pds_search_hybrid("cafe", domains=["thoughts"], date_from="2026-06-15",
+                                   date_to="2026-06-15")["hits"]
+    assert hit["record_id"] == "visible" and hit["score"] >= 0.55
+
+
+def test_imap_no_enabled_accounts_is_unconfigured_and_cli_errors_do_not_mutate_dry_run(
+        store, monkeypatch, capsys):
+    from argparse import Namespace
+
+    layout, conn, _ = store
+    config = layout.config_dir / "offline.yaml"
+    config.write_text("accounts: []")
+    assert imap.sync_imap_accounts(*store, config_path=config)["status"] == "unconfigured"
+    config.write_text("accounts:\n  - {name: fake, username: demo, host: example.invalid, folders: [A, B]}\n")
+    def unavailable(*args):
+        raise OSError("fixture unavailable")
+    monkeypatch.setattr(imap, "_resolve_password", unavailable)
+    cli = import_module(f"{runtime}.cli")
+    args = Namespace(config=config, pds_root=layout.root, dry_run=True, pretty=False, no_ingest=True)
+    assert cli.cmd_sync_imap(args) == 1
+    assert json.loads(capsys.readouterr().out)["imap_sync"]["status"] == "error"
+    assert all(db.get_sync_cursor(conn, f"imap:fake:{folder}") is None for folder in ("A", "B"))
+    args.dry_run = False
+    assert cli.cmd_sync_imap(args) == 1
+    assert all(db.get_sync_cursor(conn, f"imap:fake:{folder}")["consecutive_failures"] == 1
+               for folder in ("A", "B"))

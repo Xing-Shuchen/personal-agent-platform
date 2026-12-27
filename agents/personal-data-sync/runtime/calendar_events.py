@@ -212,6 +212,10 @@ def occurrences(conn: sqlite3.Connection, start: datetime, end: datetime, *, bus
         first = datetime.fromisoformat(row["occurred_at"]).astimezone(zone)
         finish = datetime.fromisoformat(row["ended_at"]).astimezone(zone) if row["ended_at"] else first
         duration = finish - first
+        # A timed event with no end is a point reminder. It remains visible
+        # in the agenda, but only positive-duration intervals block time.
+        if busy_only and duration <= timedelta(0):
+            continue
         schedule = _schedule(first, data)
         for point in schedule.xafter(start.astimezone(zone) - duration, inc=True):
             if point >= end:
