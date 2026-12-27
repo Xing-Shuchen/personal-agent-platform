@@ -109,7 +109,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     finally:
         conn.close()
     _print_json(res, pretty=args.pretty)
-    return 0
+    return int(res.get("sources", {}).get("imap_sync", {}).get("status") in {"partial", "error"})
 
 
 def cmd_sync_imap(args: argparse.Namespace) -> int:
@@ -135,7 +135,7 @@ def cmd_sync_imap(args: argparse.Namespace) -> int:
     finally:
         conn.close()
     _print_json(out, pretty=args.pretty)
-    return 0
+    return int(sync_res["status"] in {"partial", "error"})
 
 
 def cmd_compile_snapshot(args: argparse.Namespace) -> int:
