@@ -82,6 +82,8 @@ Each queued branch has a stable message ID. PAP records each attempt before call
 
 Use `pap delivery list` to see outstanding message IDs and statuses. A timeout or an interrupted send can leave an `unknown` outcome. PAP will not retry it automatically. Check the channel history first. Run `pap delivery resolve ID --outcome sent` to acknowledge delivery, or `pap delivery resolve ID --outcome not-sent` to allow the next eligible retry within the three-attempt budget. Neither command sends a message.
 
+For `intelligence` and `serendipity`, a gate allowance must match the run and a candidate in its prepared context. Each attempt, including a queued retry, rechecks that allowance before sending. A missing or conflicting decision retires the pending message as `superseded`. This includes older queued briefs without a candidate ID. Only a successful delivery counts toward future evidence-pair deduplication.
+
 ### Weekly note conflicts
 
 Personal Historian replaces a weekly Obsidian note only when its path and content match the previous publication receipt. A first-time collision, a legacy note without a receipt, or a manual edit leaves the note intact. On `projection_conflict`, compare the private draft at `metadata.pending_path` with the vault note. To resume automatic updates, move the annotated copy to a separate filename, rerun the renderer for that week, and keep manual notes in the separate file.

@@ -130,7 +130,7 @@ def _validate(data: Record) -> None:
         if (item.get("status") not in ("pending", "sending", "unknown")
                 or type(item.get("attempts")) is not int or item["attempts"] < 0
                 or any(item.get(k) is not None and not isinstance(item[k], str)
-                       for k in ("target", "channel", "account"))):
+                       for k in ("target", "channel", "account", "gate_candidate_id"))):
             raise ValueError("invalid delivery state")
         _time(item.get("deliver_at"))
         if "retry_after" in item:
@@ -181,7 +181,8 @@ class DeliveryQueue:
 
     def enqueue(self, *, run_id: str, job_key: str, branch: str, response: str,
                 deliver_at: datetime, now: datetime, target: str | None, channel: str | None,
-                account: str | None, immediate: bool = False, previous_reminder: str | None = None) -> tuple[Record, bool]:
+                account: str | None, immediate: bool = False, previous_reminder: str | None = None,
+                gate_candidate_id: str | None = None) -> tuple[Record, bool]:
         """Return the record and whether this caller owns a new immediate send."""
         mid = message_id(run_id, job_key, branch)
         if not all((run_id, job_key, branch, response, deliver_at.tzinfo, now.tzinfo)):
@@ -206,7 +207,8 @@ class DeliveryQueue:
                         return earlier, False
             existing = _find(data, mid)
             if existing:
-                if existing["response"] != response:
+                if (existing["response"] != response
+                        or existing.get("gate_candidate_id") != gate_candidate_id):
                     raise ValueError("different output already queued for branch")
                 if immediate and branch == "notify" and existing["status"] == "pending":
                     # A fresh readiness check can retry the same reminder.
@@ -218,6 +220,8 @@ class DeliveryQueue:
                         response=response, target=target, channel=channel, account=account,
                         deliver_at=deliver_at.isoformat(), created_at=now.isoformat(),
                         status="pending", attempts=0)
+            if gate_candidate_id is not None:
+                item["gate_candidate_id"] = gate_candidate_id
             if immediate:
                 _begin_attempt(item, now)
             data["entries"].append(item)

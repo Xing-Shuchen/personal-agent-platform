@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
+from . import gate
 from .delivery import (
     DELIVERY_RETRY_DELAY, MAX_DELIVERY_ATTEMPTS, DeliveryQueue, DeliveryResult,
     delivery_summary, merge_deliveries, message_id as delivery_id,
@@ -543,8 +544,16 @@ def _send_claimed(
     queue: DeliveryQueue, attempt: dict[str, Any], now: datetime,
     sender: Callable[..., subprocess.CompletedProcess[str]] | None, *, immediate: bool = False,
 ) -> DeliveryResult:
+    # Queueing, retries and transport are separate steps. A conflicting
+    # callback may have revoked the original allowance in the meantime.
+    authorized = True
+    agent = attempt["job_key"].partition("/")[0]
+    if agent in gate.COGNITION_AGENTS and attempt["branch"] != "notify":
+        verdict = gate.decision_for_run(agent, attempt["run_id"], queue.path.with_name(gate.DEFAULT_DB.name))
+        candidate = attempt.get("gate_candidate_id")
+        authorized = bool(verdict and verdict.allowed and candidate and verdict.get("candidate_id") == candidate)
     try:
-        outcome = _send_message(
+        outcome = "superseded" if not authorized else _send_message(
             attempt["response"], message_id=attempt["message_id"], run_id=attempt["run_id"],
             target=attempt["target"], channel=attempt["channel"], account=attempt["account"],
             sender=sender,
@@ -635,7 +644,7 @@ def resolve_delivery(root: Path, mid: str, outcome: str, *, run_log: Path,
 def _confirm_feedback(root: Path, result: DeliveryResult) -> DeliveryResult:
     agent = result.job_key.partition("/")[0]
     if (result.status in {"sent", "deferred-sent"} and result.branch == "general"
-            and agent in {"intelligence", "serendipity"}):
+            and agent in gate.COGNITION_AGENTS):
         try:
             from .cognition_gate import confirm
             confirm(root, agent, result.run_id)
@@ -670,14 +679,14 @@ def _submit_branch(
     path: Path, *, run_id: str, job_key: str, branch: str, response: str, now: datetime,
     target: str | None, channel: str | None, account: str | None,
     sender: Callable[..., subprocess.CompletedProcess[str]] | None,
-    defer_until: datetime | None = None,
+    defer_until: datetime | None = None, gate_candidate_id: str | None = None,
 ) -> DeliveryResult:
     queue = DeliveryQueue(path)
     try:
         item, claimed = queue.enqueue(
             run_id=run_id, job_key=job_key, branch=branch, response=response,
             deliver_at=defer_until or now, now=now, target=target, channel=channel, account=account,
-            immediate=defer_until is None,
+            immediate=defer_until is None, gate_candidate_id=gate_candidate_id,
         )
     except Exception as exc:
         return _queue_error(exc, {
@@ -764,6 +773,12 @@ def _route_output(
     sender: Callable[..., subprocess.CompletedProcess[str]] | None,
 ) -> tuple[RunResult, tuple[DeliveryResult, ...]]:
     response, _ = normalize_terminal_response(result.response)
+    gate_candidate = None
+    if due.spec.name in gate.COGNITION_AGENTS:
+        gate_candidate = result.usage.get("runtime", {}).get("gate_candidate_id")
+        if not isinstance(gate_candidate, str) or not gate_candidate.strip():
+            response = "NO_REPLY"
+            result = replace(result, response=response)
     completed_at = _parse_time(result.completed_at) or now
     deadline = _delivery_deadline(due.job, completed_at) if due.job.deliver_at else None
     # Only local configuration chooses a destination. Model output may mark
@@ -782,7 +797,8 @@ def _route_output(
             else:
                 political = _submit_branch(
                     path, run_id=result.run_id, job_key=due.key, branch="politics", response=politics,
-                    defer_until=deadline or completed_at, now=now, sender=sender, **route,
+                    defer_until=deadline or completed_at, now=now, sender=sender,
+                    gate_candidate_id=gate_candidate, **route,
                 )
             response = general
             result = replace(result, response=general)
@@ -793,7 +809,7 @@ def _route_output(
         deferred = deadline if deadline and completed_at < deadline else None
         primary = _submit_branch(
             path, run_id=result.run_id, job_key=due.key, branch="general", response=response,
-            defer_until=deferred, now=now, sender=sender,
+            defer_until=deferred, now=now, sender=sender, gate_candidate_id=gate_candidate,
             **primary_route.envelope(deferred=deferred is not None),
         )
     return result, (primary, political) if political else (primary,)

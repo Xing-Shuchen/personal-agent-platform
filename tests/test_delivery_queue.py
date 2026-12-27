@@ -225,3 +225,13 @@ def test_delayed_completion_cannot_overwrite_operator_resolution_or_a_new_claim(
     assert store.snapshot(then)[0]["attempt_id"] == new["attempt_id"]
     store.finish(new, "sent", then + scheduler.DELIVERY_RETRY_DELAY)
     assert not store.snapshot(then)
+
+
+def test_legacy_proactive_message_without_candidate_receipt_is_retired(queue):
+    scheduler._queue_deferred_delivery(
+        queue, run_id="legacy", job_key="intelligence/intelligence-pulse",
+        response="stale", deliver_at=NOW, channel="mail", account="demo", target="recipient")
+    calls = []
+    outcome, = drain(queue, successful(calls))
+    assert not calls and outcome.status == "deferred-superseded"
+    assert drain(queue, successful(calls)) == []

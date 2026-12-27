@@ -31,28 +31,36 @@ def complete(root: Path, agent: str, request: dict[str, Any], index_path: Path) 
             item = dict(item, status="accepted")
         judgements.append(item)
     index = None
+    verified = False
+    candidate = verdict.get("candidate_id") if verdict else None
     try:
+        if not index_path.is_file():
+            raise FileNotFoundError(index_path)
         index = Index(index_path)
-        row = index.db.execute("SELECT metadata_json FROM retrieval_runs WHERE retrieval_run_id=?", (rid,)).fetchone()
-        if row:
-            pack = json.loads(row[0])
-            ids = {r.get("candidate_id") for r in pack.get("candidate_records", [])}
-            if not ids:
-                reason = "no-candidates"
-            elif pack.get("kind") != agent or (verdict and verdict.get("candidate_id")
-                                               and verdict["candidate_id"] not in ids):
-                reason = "candidate-mismatch"
+        row = index.db.execute(
+            "SELECT metadata_json FROM retrieval_runs WHERE retrieval_run_id=?", (rid,)).fetchone()
+        pack = json.loads(row[0]) if row else {}
+        ids = {item["candidate_id"] for item in pack.get("candidate_records", [])
+               if isinstance(item, dict) and isinstance(item.get("candidate_id"), str)}
+        if not ids:
+            reason = "no-candidates"
+        elif pack.get("kind") != agent or (not reason and candidate not in ids):
+            reason = "candidate-mismatch"
+        elif not reason:
+            verified = True
         feedback = index.complete_retrieval(run_id=rid, agent=agent, decisions=judgements)
     except (FileNotFoundError, sqlite3.OperationalError):
-        # Feedback is optional. A verified gate decision remains authoritative
-        # if a concurrent index rebuild prevents recording a judgement.
+        # A failed learning write must not invalidate an already verified
+        # candidate. A missing pack, however, cannot authorize a message.
         feedback = {"state": "skipped"}
     finally:
         if index is not None:
             index.close()
     metadata = {"context_pack": True, "retrieval_feedback": feedback}
-    if reason:
-        metadata["silence_enforced"] = reason
+    if verified:
+        metadata["gate_candidate_id"] = candidate
+    else:
+        metadata["silence_enforced"] = reason or "missing-pack"
         reply = "NO_REPLY"
     return {"status": "success", "response": reply, "metadata": metadata}
 

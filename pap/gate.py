@@ -24,6 +24,7 @@ from .state import append_jsonl, file_lock, iter_jsonl, load_state, save_json
 
 DEFAULT_DB = Path("var/state/gate-state.json")
 DEFAULT_LOG = Path("var/state/gate-log.jsonl")
+COGNITION_AGENTS = frozenset({"serendipity", "intelligence"})
 
 MIN_PRIORITY = 70          # daytime bar for interruption-worthy items
 QUIET_PRIORITY = 90        # required bar inside quiet hours
@@ -189,7 +190,9 @@ def decision_for_run(agent: str, run_id: str | None, db_path: Path) -> GateDecis
         entry = load_state(db_path)["agents"].get(agent, {})
         row = entry.get("run_decisions", {}).get(run_id)
         if (isinstance(row, dict) and row.get("run_id") == run_id and row.get("agent") == agent
-                and type(row.get("allowed")) is bool):
+                and type(row.get("allowed")) is bool
+                and (row.get("candidate_id") is None
+                     or isinstance(row["candidate_id"], str) and row["candidate_id"].strip())):
             return GateDecision(row)
     except (OSError, ValueError, AttributeError, TypeError):
         pass
@@ -218,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def run_cli(args: argparse.Namespace) -> int:
     run_id = args.run_id
-    if not run_id and args.agent in ("serendipity", "intelligence"):
+    if not run_id and args.agent in COGNITION_AGENTS:
         run_id = os.environ.get("PAP_RUN_ID")
     decision = decide(args.agent, args.dedupe_key, args.priority, db_path=args.db, run_id=run_id,
                       candidate_id=args.candidate_id, message=args.message)
