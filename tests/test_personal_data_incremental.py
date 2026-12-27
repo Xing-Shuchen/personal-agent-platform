@@ -492,3 +492,50 @@ def test_imap_no_enabled_accounts_is_unconfigured_and_cli_errors_do_not_mutate_d
     assert cli.cmd_sync_imap(args) == 1
     assert all(db.get_sync_cursor(conn, f"imap:fake:{folder}")["consecutive_failures"] == 1
                for folder in ("A", "B"))
+
+
+def _propose(layout):
+    tools = import_module(f"{runtime}.mcp_tools").PDSMCPToolbox(layout)
+    return tools.pds_propose_observation("goal_thought", "Review", {})["observation_id"]
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_observation_reviews_are_idempotent_and_terminal(store, approve):
+    layout, conn, _ = store
+    oid = _propose(layout)
+    first = lifecycle.promote_observation(layout, conn, oid, approve=approve)
+    assert lifecycle.promote_observation(layout, conn, oid, approve=approve) == first
+    with pytest.raises(ValueError):
+        lifecycle.promote_observation(layout, conn, oid, approve=not approve)
+    row = conn.execute("SELECT * FROM staging_observations").fetchone()
+    assert row["status"] == first["status"]
+    assert row["promoted_record_id"] == first.get("promoted_record_id")
+    assert [r[0] for r in conn.execute("SELECT record_id FROM records")] == (
+        [first["promoted_record_id"]] if approve else [])
+
+
+def test_review_rolls_back_insert_and_adopts_existing_record_on_retry(store):
+    import sqlite3
+
+    layout, conn, _ = store
+    oid = _propose(layout)
+    conn.execute("""CREATE TRIGGER interrupt BEFORE UPDATE ON staging_observations
+                    BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        lifecycle.promote_observation(layout, conn, oid)
+    assert not conn.in_transaction and not conn.execute("SELECT 1 FROM records").fetchone()
+    conn.execute("DROP TRIGGER interrupt")
+    first = lifecycle.promote_observation(layout, conn, oid)
+    with conn:
+        conn.execute("UPDATE staging_observations SET promoted_record_id='dangling'")
+    assert lifecycle.promote_observation(layout, conn, oid) == first
+    assert conn.execute("SELECT promoted_record_id FROM staging_observations").fetchone()[0] == first["promoted_record_id"]
+    with conn:
+        conn.execute("UPDATE staging_observations SET status='pending', promoted_record_id=NULL")
+    assert lifecycle.promote_observation(layout, conn, oid) == first
+    with conn:
+        conn.execute("UPDATE records SET status='tombstoned'")
+        conn.execute("UPDATE staging_observations SET status='pending', promoted_record_id=NULL")
+    with pytest.raises(ValueError):
+        lifecycle.promote_observation(layout, conn, oid)
+    assert conn.execute("SELECT status FROM staging_observations").fetchone()[0] == "pending"

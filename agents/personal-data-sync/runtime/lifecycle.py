@@ -180,22 +180,42 @@ def promote_observation(
     approve: bool = True,
     tz_name: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
-    """Approve or reject a Tier-5 staging observation (§5.3.4)."""
-    row = conn.execute(
-        "SELECT * FROM staging_observations WHERE observation_id = ?",
-        (observation_id,),
-    ).fetchone()
-    if row is None:
-        raise KeyError(f"Observation not found: {observation_id}")
-    now_iso = datetime.now(ZoneInfo(tz_name)).isoformat(timespec="seconds")
-    if not approve:
-        conn.execute(
-            "UPDATE staging_observations SET status = 'rejected', reviewed_at = ? WHERE observation_id = ?",
-            (now_iso, observation_id),
-        )
-        conn.commit()
-        return {"observation_id": observation_id, "status": "rejected"}
+    """Commit a review and its actual record reference as a single decision."""
+    if conn.in_transaction:
+        raise ValueError("review requires an idle connection")
+    desired = "approved" if approve else "rejected"
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM staging_observations WHERE observation_id = ?", (observation_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Observation not found: {observation_id}")
+        if row["status"] not in ("pending", desired):
+            raise ValueError(f"Observation already {row['status']}")
+        record_id = None
+        if approve:
+            record_id = _confirmed_record(layout, conn, row, tz_name)
+        if row["status"] == "pending":
+            conn.execute(
+                """UPDATE staging_observations SET status=?, promoted_record_id=?, reviewed_at=?
+                   WHERE observation_id=? AND status='pending'""",
+                (desired, record_id, datetime.now(ZoneInfo(tz_name)).isoformat(timespec="seconds"), observation_id),
+            )
+        elif approve and row["promoted_record_id"] != record_id:
+            # Repair a pre-upgrade dangling pointer without changing the decision.
+            conn.execute("UPDATE staging_observations SET promoted_record_id=? WHERE observation_id=?",
+                         (record_id, observation_id))
 
+    result = {"observation_id": observation_id, "status": desired}
+    if approve:
+        result["promoted_record_id"] = record_id
+        db.rebuild_search_index(conn, layout.search_db)
+    return result
+
+
+def _confirmed_record(layout: db.PDSLayout, conn: sqlite3.Connection, row: sqlite3.Row, tz_name: str) -> str:
+    observation_id = row["observation_id"]
     payload = json.loads(row["payload_json"] or "{}")
     rec = build_record(
         domain=row["domain"],
@@ -213,22 +233,20 @@ def promote_observation(
         tags=["confirmed-observation", row["domain"]],
         tz_name=tz_name,
     )
-    db.insert_record(conn, rec, tombstones_db=layout.tombstones_db)
-    conn.execute(
-        """
-        UPDATE staging_observations
-        SET status = 'approved', promoted_record_id = ?, reviewed_at = ?
-        WHERE observation_id = ?
-        """,
-        (rec["record_id"], now_iso, observation_id),
-    )
-    conn.commit()
-    db.rebuild_search_index(conn, layout.search_db)
-    return {
-        "observation_id": observation_id,
-        "status": "approved",
-        "promoted_record_id": rec["record_id"],
-    }
+    if row["status"] == "pending":
+        inserted, action = db.insert_record(conn, rec, tombstones_db=layout.tombstones_db, commit=False)
+        if inserted:
+            return rec["record_id"]
+        if action != "duplicate_ignored":
+            raise ValueError(f"Observation was not promoted: {action}")
+    existing = conn.execute(
+        """SELECT record_id FROM records WHERE dedup_key=? AND source_native_id=?
+           AND source_system='agent_observation_confirmed' AND status='active'""",
+        (rec["governance"]["dedup_key"], observation_id),
+    ).fetchone()
+    if not existing:
+        raise ValueError("Observation has no active confirmed record")
+    return existing["record_id"]
 
 
 def export_portable_bundle(
