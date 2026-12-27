@@ -123,12 +123,12 @@ def _reconcile_grounded_text_only(lib: Library, owner: str, capture_id: str,
 
 
 def _notified_batch_is_current(batch: dict, *, notified: bool,
-                               revised_notice: bool, unbound: bool,
+                               unbound: bool,
                                matching_runs: list[dict],
                                latest_runs: dict[str, dict],
                                pending_review_ids: set[str]) -> bool:
     captures = set(batch["capture_ids"])
-    return (notified and revised_notice and not unbound and
+    return (notified and not unbound and
             captures.isdisjoint(pending_review_ids) and
             {run["capture_id"] for run in matching_runs} == captures and
             all(latest_runs.get(capture_id, {}).get("outcome") in {"success", "partial", "duplicate"}
@@ -931,24 +931,6 @@ def _origin_route(batch: dict) -> list[str]:
     return ["--channel", channel, "--account", account]
 
 
-def _notify(root: Path, batch: dict, note: Path, count: int, *,
-            unresolved: int = 0, issues: int = 0) -> None:
-    marker = root / "notifications" / f"{batch['id']}.json"
-    if marker.exists():
-        return
-    alignment = "、EPUB 辅助核对" if batch.get("isbn") else ""
-    message = (f"《{note.stem}》照片已用 OCR 识别{alignment}，并写入图书专员数据库和 Obsidian。"
-               f"当前 {count} 条画线/笔记；{unresolved} 条页码、{issues} 张提取差异待核对。"
-               f"请在「2Area/40 学习与阅读/阅读笔记/{note.name}」review；"
-               "手写文字标为待核对。")
-    command = [_openclaw_bin(), "message", "send", *_origin_route(batch),
-               "--target", batch["origin"]["conversation_id"], "--message", message, "--json"]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=45)
-    if result.returncode:
-        raise RuntimeError("review notification failed")
-    _atomic_write(marker, json.dumps({"batch_id": batch["id"], "sent_at": _now()}).encode())
-
-
 def _review_digest(traces: list[dict]) -> str:
     evidence = [(trace["id"], trace["revision"], trace["location"]["page"],
                  trace["content"]["printed_text"]["text"],
@@ -958,22 +940,35 @@ def _review_digest(traces: list[dict]) -> str:
                                      sort_keys=True).encode()).hexdigest()[:16]
 
 
-def _notify_correction(root: Path, batch: dict, note: Path, count: int, *,
-                       unresolved: int = 0, issues: int = 0,
-                       revision_key: str) -> None:
-    marker = root / "notifications" / f"{batch['id']}-revision-{revision_key}.json"
-    if marker.exists():
-        return
-    message = (f"《{note.stem}》的页码与画线识别已更新，数据库和 Obsidian 已同步更新。"
-               f"现有 {count} 条画线/笔记；{unresolved} 条页码、{issues} 张提取差异待核对。"
-               f"请在「2Area/40 学习与阅读/阅读笔记/{note.name}」review。")
-    result = subprocess.run([_openclaw_bin(), "message", "send", *_origin_route(batch),
-                             "--target", batch["origin"]["conversation_id"], "--message", message,
-                             "--json"], capture_output=True, text=True, timeout=45)
+def _send_review_notice(root: Path, batch: dict, note: Path, count: int, *,
+                        revision_key: str, unresolved: int = 0, issues: int = 0,
+                        unchanged_legacy: bool = False) -> None:
+    marker = root / "notifications" / f"{batch['id']}.json"
+    digest = hashlib.sha256(json.dumps([revision_key, note.name, count, unresolved, issues]).encode()).hexdigest()
+    correction = marker.exists()
+    if correction:
+        previous = json.loads(marker.read_text(encoding="utf-8"))
+        if previous.get("digest") == digest:
+            return
+        # Earlier workers only recorded sent_at. Adopt an unchanged, already
+        # delivered snapshot without manufacturing a correction on upgrade.
+        if "digest" not in previous and unchanged_legacy:
+            _atomic_write(marker, json.dumps({**previous, "digest": digest, "issues": issues}).encode())
+            return
+        prefix = f"《{note.stem}》的识别或待核对项已更新，数据库和 Obsidian 已同步更新。"
+    else:
+        alignment = "、EPUB 辅助核对" if batch.get("isbn") else ""
+        prefix = f"《{note.stem}》照片已用 OCR 识别{alignment}，并写入图书专员数据库和 Obsidian。"
+    message = (f"{prefix}当前 {count} 条画线/笔记；{unresolved} 条页码、{issues} 张提取差异待核对。"
+               f"请在「2Area/40 学习与阅读/阅读笔记/{note.name}」review。"
+               + ("" if correction else "手写文字标为待核对。"))
+    command = [_openclaw_bin(), "message", "send", *_origin_route(batch),
+               "--target", batch["origin"]["conversation_id"], "--message", message, "--json"]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=45)
     if result.returncode:
-        raise RuntimeError("correction notification failed")
-    _atomic_write(marker, json.dumps({"batch_id": batch["id"],
-                                       "sent_at": _now()}).encode())
+        raise RuntimeError("review notification failed")
+    _atomic_write(marker, json.dumps({"batch_id": batch["id"], "sent_at": _now(),
+                                      "digest": digest, "issues": issues}).encode())
 
 
 def _sync_digital(lib: Library, root: Path, owner: str, *,
@@ -1094,7 +1089,9 @@ def _process_batch(lib: Library, root: Path, vault: Path | None, owner: str,
     if vault:
         _remove_vault_images(vault, batch, lib, owner)
         _hide_vault_markers(vault, batch)
-    notified = (root / "notifications" / f"{batch['id']}.json").exists()
+    marker = root / "notifications" / f"{batch['id']}.json"
+    notified = marker.exists()
+    snapshot = root / "reconciliations" / f"{batch['id']}.json"
     match = _book_for_assigned_context(lib, root, owner, batch["capture_ids"])
     if match:
         isbn, epub = match
@@ -1112,14 +1109,11 @@ def _process_batch(lib: Library, root: Path, vault: Path | None, owner: str,
         work_root = root / "bookscan-runs" / hashlib.sha256(owner.encode()).hexdigest()[:16]
         extractor = bookscan_extractor(epub, work_root=work_root,
                                        expected_epub_sha256=epub_hash, expected_processor=processor_version)
-        pending_review_ids = _latest_pending_review_ids(
-            _current(lib, owner, "ProcessingRun"))
     else:
         title = "待确认书籍"
         version = f"bookscan-segment-v1:{processor_version}:no-epub"
         work_root = root / "bookscan-runs" / hashlib.sha256(owner.encode()).hexdigest()[:16]
         extractor = bookscan_extractor(None, work_root=work_root, expected_processor=processor_version)
-        pending_review_ids = set()
     for capture_id in batch["capture_ids"]:
         try:
             auto_reconcile_fully_reviewed(lib, owner, capture_id)
@@ -1140,37 +1134,40 @@ def _process_batch(lib: Library, root: Path, vault: Path | None, owner: str,
     latest_runs = {run["capture_id"]: run for run in
                    _current(lib, owner, "ProcessingRun")}
     pending_review_ids = _latest_pending_review_ids(list(latest_runs.values()))
-    runs = [run for run in _current(lib, owner, "ProcessingRun")
+    runs = [run for run in latest_runs.values()
             if run["capture_id"] in batch["capture_ids"] and
             run["extractor_version"] == version and
             run["outcome"] in {"success", "partial", "duplicate"}]
-    revised_notice = any((root / "notifications").glob(f"{batch['id']}-revision*.json"))
+    last_notice = json.loads(marker.read_text(encoding="utf-8")) if notified else {}
     unbound = any(trace["work_id"] is None for trace in _current(lib, owner, "ReadingTrace")
                   if trace["status"] == "active" and
                   trace["source"].get("capture_id") in batch["capture_ids"])
-    if _notified_batch_is_current(batch, notified=notified,
-                                 revised_notice=revised_notice, unbound=unbound,
-                                 matching_runs=runs, latest_runs=latest_runs,
-                                 pending_review_ids=pending_review_ids):
+    if not snapshot.exists() and not last_notice.get("issues") and _notified_batch_is_current(
+            batch, notified=notified, unbound=unbound, matching_runs=runs,
+            latest_runs=latest_runs, pending_review_ids=pending_review_ids):
         existing = [trace for trace in _current(lib, owner, "ReadingTrace")
                     if trace["status"] == "active" and
                     trace["source"].get("capture_id") in batch["capture_ids"]]
+        if not match:
+            work_ids = {trace["work_id"] for trace in existing if trace["work_id"]}
+            if len(work_ids) == 1:
+                title = lib.get(owner, "Work", next(iter(work_ids)))["title"]
         if vault:
             _refresh_generated_note(vault, batch, title, existing, existing,
                                     _capture_received_times(lib, owner,
                                         {trace["source"]["capture_id"] for trace in existing}))
             note = _consolidate_generated_note(lib, owner, title, vault)
-            _notify_correction(root, batch, note, len(existing),
-                               unresolved=sum(trace["location"]["page"] is None
-                                              for trace in existing),
-                               revision_key=_review_digest(existing))
+            _send_review_notice(
+                root, batch, note, len(existing), revision_key=_review_digest(existing),
+                unresolved=sum(trace["location"]["page"] is None for trace in existing),
+                unchanged_legacy=all(trace.get("created_at", "") <= last_notice.get("sent_at", "")
+                                     for trace in existing))
         unresolved = sum(trace["location"]["page"] is None for trace in existing)
         return ({"batch_id": batch["id"], "status": "partial",
                  "traces": len(existing), "unresolved_pages": unresolved,
                  "note": str(vault / "2Area" / "40 学习与阅读" / "阅读笔记" / f"{title}.md")
                  if vault else None} if unresolved else
                 {"batch_id": batch["id"], "status": "unchanged"})
-    snapshot = root / "reconciliations" / f"{batch['id']}.json"
     if notified:
         if snapshot.exists():
             old_traces = json.loads(snapshot.read_text(encoding="utf-8"))
@@ -1224,22 +1221,16 @@ def _process_batch(lib: Library, root: Path, vault: Path | None, owner: str,
         return {"batch_id": batch["id"], "status": "partial", "traces": len(traces),
                 "code": "NEEDS_BOOK_RESOLUTION"}
     if notified:
-        note = _refresh_generated_note(vault, batch, title, old_traces, traces,
-                                       _capture_received_times(lib, owner,
-                                           {trace["source"]["capture_id"] for trace in traces}))
-        note = _consolidate_generated_note(lib, owner, title, vault)
-        _notify_correction(root, batch, note, len(traces),
-                           unresolved=sum(trace["location"]["page"] is None for trace in traces),
-                           issues=len(extraction_issues),
-                           revision_key=_review_digest(traces))
-        snapshot.unlink(missing_ok=True)
+        _refresh_generated_note(vault, batch, title, old_traces, traces,
+                                _capture_received_times(lib, owner,
+                                    {trace["source"]["capture_id"] for trace in traces}))
     else:
-        note = _export(lib, owner, batch, title, vault)
-        note = _consolidate_generated_note(lib, owner, title, vault)
-        _notify(root, batch, note, len(traces),
-                unresolved=sum(trace["location"]["page"] is None for trace in traces),
-                issues=len(extraction_issues))
+        _export(lib, owner, batch, title, vault)
+    note = _consolidate_generated_note(lib, owner, title, vault)
     unresolved = sum(trace["location"]["page"] is None for trace in traces)
+    _send_review_notice(root, batch, note, len(traces), revision_key=_review_digest(traces),
+                        unresolved=unresolved, issues=len(extraction_issues))
+    snapshot.unlink(missing_ok=True)
     return {"batch_id": batch["id"],
             "status": "partial" if unresolved or extraction_issues else "processed",
             "traces": len(traces), "unresolved_pages": unresolved,

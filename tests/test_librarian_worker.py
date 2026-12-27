@@ -16,7 +16,7 @@ from agents.librarian.runtime.worker import (_catalog, _current, _hide_vault_mar
                                              _remove_vault_images, _sync_digital,
                                              _render_batch_note, _render_batch_note_legacy,
                                              _refresh_generated_note, _review_digest,
-                                             _notify_correction,
+                                             _send_review_notice,
                                              _repair_legacy_auto_affinity)
 
 
@@ -34,7 +34,7 @@ def test_only_latest_pending_run_reopens_a_capture() -> None:
 def test_notified_batch_does_not_hide_a_newer_pending_or_failed_run() -> None:
     batch = {"capture_ids": ["capture_one"]}
     matching = [{"capture_id": "capture_one", "outcome": "success"}]
-    args = {"notified": True, "revised_notice": True, "unbound": False,
+    args = {"notified": True, "unbound": False,
             "matching_runs": matching, "latest_runs": {"capture_one": matching[0]},
             "pending_review_ids": set()}
     assert _notified_batch_is_current(batch, **args)
@@ -239,11 +239,11 @@ def test_correction_notice_dedupes_each_distinct_trace_state(tmp_path: Path,
              "content": {"printed_text": {"text": "first"},
                          "annotation": {"text": None}}}
     first_key = _review_digest([trace])
-    _notify_correction(tmp_path, batch, note, 1, revision_key=first_key)
-    _notify_correction(tmp_path, batch, note, 1, revision_key=first_key)
+    _send_review_notice(tmp_path, batch, note, 1, revision_key=first_key)
+    _send_review_notice(tmp_path, batch, note, 1, revision_key=first_key)
     changed = {**trace, "revision": 2,
                "location": {"page": {"number": 24, "label": "24"}}}
-    _notify_correction(tmp_path, batch, note, 1, revision_key=_review_digest([changed]))
+    _send_review_notice(tmp_path, batch, note, 1, revision_key=_review_digest([changed]))
     assert len(sent) == 2
 
 
@@ -785,3 +785,66 @@ def test_worker_delegates_catalog_and_chapter_lookup_without_a_write_transaction
             {1: "Fixture chapter"}, {"rt_printed": (1, 42.0), "rt_note": (1, 42.5)})
 
     assert calls == [{"kind": "opf_metadata"}, {"kind": "chapter_layout", "texts": [printed]}]
+
+
+def test_unchanged_batch_then_edits_and_issue_counts_notify_once_each(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agents.librarian.runtime import worker
+
+    batch = {"id": "batch_one", "capture_ids": ["capture_one"],
+             "origin": {"transport": "mock", "account_id": "reader", "conversation_id": "room"}}
+    trace = {"id": "rt_one", "revision": 1, "status": "active", "work_id": "work_one",
+             "source": {"capture_id": "capture_one"}, "location": {"page": {"number": 12}},
+             "content": {"printed_text": {"text": "same"}, "annotation": {"text": None}}}
+    run = {"capture_id": "capture_one", "extractor_version": "bookscan-segment-v1:v1:no-epub",
+           "outcome": "success"}
+    lib = SimpleNamespace(get=lambda *args: {"title": "Sample"})
+    monkeypatch.setattr(worker, "_current", lambda lib, owner, model: {
+        "ProcessingRun": [run], "ReadingTrace": [trace]}[model])
+    for name in ("_remove_vault_images", "_hide_vault_markers", "_book_for_assigned_context",
+                 "bookscan_extractor", "auto_reconcile_fully_reviewed", "process_capture",
+                 "_resolve_batch_page_sequence", "_capture_received_times",
+                 "_export", "_refresh_generated_note"):
+        monkeypatch.setattr(worker, name, lambda *a, **kw: None)
+    monkeypatch.setattr(worker, "_consolidate_generated_note",
+                        lambda lib, owner, title, vault: vault / f"{title}.md")
+    sent = []
+    fail = False
+
+    def send(command, **kwargs):
+        sent.append(command[command.index("--message") + 1])
+        return SimpleNamespace(returncode=int(fail))
+
+    monkeypatch.setattr(worker.subprocess, "run", send)
+
+    def process():
+        return worker._process_batch(lib, tmp_path, tmp_path, "owner", batch, None, "v1")
+
+    assert process()["status"] == "processed"
+    assert process()["status"] == "unchanged"
+    assert len(sent) == 1 and "Sample" in sent[0]
+    marker = tmp_path / "notifications" / "batch_one.json"
+    delivered = marker.read_bytes()
+    trace["revision"] += 1
+    fail = True
+    with pytest.raises(RuntimeError, match="notification failed"):
+        process()
+    assert marker.read_bytes() == delivered
+    fail = False
+    process()
+    process()
+    assert len(sent) == 3 and sent[1] == sent[2]
+    trace["content"]["printed_text"]["text"] = "updated"
+    process()
+    process()
+    assert len(sent) == 4
+    for count in (1, 1, 0, 0):
+        _send_review_notice(tmp_path, batch, tmp_path / "Sample.md", 1,
+                            revision_key=_review_digest([trace]), issues=count)
+    assert len(sent) == 6
+    assert "1 张提取差异" in sent[-2] and "0 张提取差异" in sent[-1]
+    assert len(list(marker.parent.iterdir())) == 1
+
+    marker.write_text(json.dumps({"batch_id": batch["id"], "sent_at": "2026-01-01T00:00:00Z"}))
+    process()
+    assert len(sent) == 6 and json.loads(marker.read_text())["digest"]
