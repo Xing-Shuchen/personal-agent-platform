@@ -21,6 +21,7 @@ from .delivery import (
     DELIVERY_RETRY_DELAY, MAX_DELIVERY_ATTEMPTS, DeliveryQueue, DeliveryResult,
     delivery_summary, merge_deliveries, message_id as delivery_id,
 )
+from .readiness import check_job
 from .routing import JobRoute, resolve_route
 from .run import RunResult, invoke, is_retryable, job_invocation, normalize_terminal_response
 from .schedule import matches_schedule
@@ -167,11 +168,13 @@ class TickResult:
     delivery: str
     deliveries: tuple[DeliveryResult, ...] = ()
     audit_error: str = ""
+    readiness: str = ""
+    route: str = ""
 
     @property
     def failed(self) -> bool:
         return (bool(self.audit_error) or self.delivery in {"tick-error", "claim-lost"}
-                or (self.run is not None and self.run.status not in {"success", "not_ready"})
+                or (self.run is not None and self.run.status not in {"success", "not_ready", "skipped"})
                 or any(outcome.failed for outcome in self.deliveries))
 
 
@@ -872,8 +875,12 @@ def tick(
     jobs = due_jobs(root, now=now, state_path=state_path, reserve=not dry_run)
     if dry_run:
         preview = TickBatch()
-        preview.extend(TickResult(due.key, due.slot.isoformat(timespec="minutes"), None, "dry-run")
-                       for due in jobs)
+        for due in jobs:
+            preview.append(TickResult(
+                due.key, due.slot.isoformat(timespec="minutes"), None, "dry-run",
+                readiness=check_job(root, due.job).describe(),
+                route=resolve_route(due.job, target=target).status,
+            ))
         return preview
 
     try:

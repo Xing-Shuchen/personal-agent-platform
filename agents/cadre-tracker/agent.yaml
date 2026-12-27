@@ -43,6 +43,7 @@ spec:
         attach_to_session: false
         delivery: local
         runner: command
+        requires_files: [agents/cadre-tracker/runtime/gate_precheck.py]
         command:
           - .venv/bin/python
           - agents/cadre-tracker/runtime/gate_precheck.py

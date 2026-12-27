@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .delivery import delivery_summary, merge_deliveries
+from .readiness import check_job
 from .routing import resolve_route
 from .spec import AgentSpec, ProactiveJob
 from .state import append_jsonl, read_jsonl
@@ -495,7 +496,7 @@ def invoke(
         job = next((item for item in spec.jobs if item.name == job_name), None)
     route = resolve_route(job)
     channel = route.channel
-    missing = [key for key in job.requires_env if not os.environ.get(key, "").strip()] if job else []
+    missing = check_job(root, job).missing if job else ()
     config_error = ""
     agent_metadata = {"id": spec.name}
     runtime_timeout = None
@@ -517,7 +518,7 @@ def invoke(
     append_jsonl(run_log, started_record)
     if missing or config_error:
         completed_at = _now().isoformat(timespec="seconds")
-        error = config_error or "Missing required environment variables: " + ", ".join(missing)
+        error = config_error or "Missing job prerequisites: " + ", ".join(missing)
         status, code = ("skipped", 0) if missing else ("failed", 1)
         append_jsonl(run_log, {"event": "run.completed", "run_id": run_id,
                      "agent_id": spec.name, "job_id": job_id, "skill": skill,

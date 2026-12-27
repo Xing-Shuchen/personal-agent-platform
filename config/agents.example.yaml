@@ -18,4 +18,6 @@ agents:
   #   enabled: false
   #   jobs:
   #     world-follow-high: {model: provider/model}
+  #     weibo-archive-daily: {enabled: false}  # disable this job on this machine
+  #     zhihu-collections-daily: {enabled: false}
   world-historian: {enabled: false}

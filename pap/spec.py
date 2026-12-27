@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
+from .readiness import valid_requirement
 from .schedule import ScheduleError, validate_schedule
 
 API_VERSION = "pap/v1"
@@ -46,6 +47,9 @@ class ProactiveJob:
     #: its schedule stay in the spec so enabling is a one-line change.
     enabled: bool = True
     requires_env: list[str] = field(default_factory=list)
+    requires_files: list[str] = field(default_factory=list)
+    requires_dirs: list[str] = field(default_factory=list)
+    requires_commands: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -219,6 +223,11 @@ def _parse_spec(path: Path) -> AgentSpec:
                     for key in requires_env
                 ):
                     raise _err(path, f"{where}.requires_env: must be a list of environment variable names")
+                for key in ("requires_files", "requires_dirs", "requires_commands"):
+                    requirements = raw.get(key, [])
+                    if not isinstance(requirements, list) or not all(map(valid_requirement, requirements)):
+                        raise _err(path, f"{where}.{key}: expected a list of non-empty names or paths "
+                                         "using ${VAR} for variables")
                 delivery = raw.get("delivery", "user-home")
                 if delivery not in ("user-home", "local"):
                     raise _err(path, f"{where}.delivery: unsupported {delivery!r}, use 'user-home' or 'local'")
@@ -303,6 +312,9 @@ def _parse_spec(path: Path) -> AgentSpec:
                         notify=dict(notify) if notify is not None else None,
                         enabled=enabled,
                         requires_env=list(requires_env),
+                        requires_files=list(raw.get("requires_files", [])),
+                        requires_dirs=list(raw.get("requires_dirs", [])),
+                        requires_commands=list(raw.get("requires_commands", [])),
                     )
                 )
         elif proactive.get("desired_jobs"):
@@ -344,7 +356,7 @@ def _parse_spec(path: Path) -> AgentSpec:
 def _apply_job_overrides(
     local_config: Path, agent_name: str, spec: AgentSpec, jobs_override: Any
 ) -> None:
-    """Apply ignored local per-job model and delivery routing overrides."""
+    """Apply local job opt-outs, model and delivery overrides."""
     if jobs_override is None:
         return
     if not isinstance(jobs_override, dict):
@@ -355,11 +367,18 @@ def _apply_job_overrides(
         if job is None or not isinstance(job_config, dict):
             raise SpecError(f"{local_config}: {agent_name}: unknown job or invalid job config: {job_name!r}")
         delivery_keys = {"delivery_target", "delivery_channel", "delivery_account"}
-        unknown = set(job_config) - {"model", "politics_route"} - delivery_keys
+        unknown = set(job_config) - {"enabled", "model", "politics_route"} - delivery_keys
         if unknown:
             raise SpecError(
                 f"{local_config}: {agent_name}: {job_name}: unknown job override keys: {sorted(unknown)}"
             )
+        if "enabled" in job_config:
+            enabled = job_config["enabled"]
+            if not isinstance(enabled, bool):
+                raise SpecError(f"{local_config}: {agent_name}: {job_name}: enabled must be a boolean")
+            if enabled and not job.enabled:
+                raise SpecError(f"{local_config}: {agent_name}: {job_name}: cannot enable a manifest-disabled job")
+            job.enabled = enabled
         if "politics_route" in job_config:
             route = job_config["politics_route"]
             if (job.delivery == "local" or not isinstance(route, dict)

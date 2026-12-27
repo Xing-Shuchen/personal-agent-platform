@@ -18,6 +18,7 @@ from . import run as run_mod
 from . import artifact as artifact_mod
 from . import scheduler as scheduler_mod
 from . import cognition as cognition_mod
+from .readiness import check_job
 from .routing import resolve_route
 from .state import load_json
 
@@ -60,13 +61,24 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         print(f"INVALID: {e}", file=sys.stderr)
         return 1
     if args.json:
-        print(json.dumps([asdict(s) | {"source_path": str(s.source_path)} for s in specs],
-                         ensure_ascii=False, indent=2, default=str))
+        records = []
+        for spec in specs:
+            record = asdict(spec) | {"source_path": str(spec.source_path)}
+            for job, data in zip(spec.jobs, record["jobs"]):
+                readiness = check_job(root, job)
+                data.update(readiness=readiness.status, missing=readiness.missing)
+            records.append(record)
+        print(json.dumps(records, ensure_ascii=False, indent=2, default=str))
     else:
         for s in specs:
             jobs = ", ".join(j.name for j in s.jobs) or "none"
             print(f"OK {s.name}: profile={s.profile_name} caps={len(s.capabilities)} "
                   f"enabled={s.enabled} proactive={s.proactive_enabled} jobs=[{jobs}]")
+            for job in s.jobs:
+                if s.enabled and job.enabled:
+                    readiness = check_job(root, job)
+                    if readiness.missing:
+                        print(f"  {s.name}/{job.name} readiness={readiness.describe()}")
         print(f"{len(specs)} agent spec(s) valid.")
     return 0
 
@@ -124,7 +136,8 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
             model = f"\tmodel={job.model}" if job.model is not None else ""
             print(f"{spec.name}/{job.name}\t{job.schedule}\t{job.skill}\t"
                   f"delivery={route.delivery}\t{state}\targs={rendered_args}{runner}{model}"
-                  f"\tsession={route.session}\troute={route.status}")
+                  f"\tsession={route.session}\troute={route.status}"
+                  f"\treadiness={check_job(root, job).describe()}")
     return 0
 
 
@@ -165,12 +178,7 @@ def _cmd_job_run(args: argparse.Namespace) -> int:
         if job is None:
             raise ValueError(f"unknown job {args.agent}/{args.job}")
         if not job.enabled:
-            # AGENTS.md: a job-level `enabled: false` in a manifest remains off —
-            # for the scheduler and for manual runs alike.
-            raise ValueError(
-                f"job {args.agent}/{args.job} is disabled in the manifest; "
-                "set enabled: true on the job to run it"
-            )
+            raise ValueError(f"job {args.agent}/{args.job} is disabled by its manifest or local settings")
         result = run_mod.invoke(
             root=root, run_log=_path_under(root, args.runs),
             **run_mod.job_invocation(spec, job, "manual-job", overrides=_parse_kv(args.arg)),
@@ -232,7 +240,12 @@ def _cmd_tick(args: argparse.Namespace) -> int:
     for item in results:
         run_id = item.run.run_id if item.run else "-"
         status = item.run.status if item.run else "due"
-        print(f"{item.job_key}\t{item.slot}\t{status}\t{run_id}\tdelivery={item.delivery}")
+        detail = ""
+        if item.readiness:
+            detail = f"\treadiness={item.readiness}\troute={item.route}"
+        elif item.run and item.run.status == "skipped":
+            detail = f"\t{item.run.error}"
+        print(f"{item.job_key}\t{item.slot}\t{status}\t{run_id}\tdelivery={item.delivery}{detail}")
         for outcome in item.deliveries:
             if outcome.failed:
                 print(f"{item.job_key}\tbranch={outcome.branch}\tmessage_id={outcome.message_id or '-'}"

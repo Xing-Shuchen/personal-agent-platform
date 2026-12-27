@@ -430,3 +430,51 @@ def test_unsupported_session_and_destination_are_diagnosed(tmp_path, directive, 
         load_platform(tmp_path)
     path.write_text(path.read_text().replace(directive, "attach_to_session: false"))
     assert load_spec(path).jobs[0].attach_to_session is False
+
+
+@pytest.mark.parametrize("key", ["requires_files", "requires_commands", "requires_dirs"])
+@pytest.mark.parametrize("value", ['"not a list"', '[null]', '[""]', '["$BASH"]', '["$(cmd)"]'])
+def test_bad_requirement_declarations(tmp_path, key, value):
+    body = VALID.replace("skill: test-skill", f"skill: test-skill\n            {key}: {value}")
+    path = write_agent(tmp_path, "test-agent", body)
+    with pytest.raises(SpecError, match=key):
+        load_spec(path)
+
+
+@pytest.mark.parametrize("value", ["true", "'false'", "1", "null"])
+def test_machine_cannot_activate_manifest_disabled_job(tmp_path, value):
+    body = VALID.replace("skill: test-skill", "skill: test-skill\n            enabled: false")
+    write_agent(tmp_path, "test-agent", body)
+    path = tmp_path / "var/config/agents.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("agents:\n  test-agent:\n    enabled: true\n    jobs:\n"
+                    f"      test-pulse:\n        enabled: {value}\n")
+    with pytest.raises(SpecError, match="cannot enable|enabled must be a boolean"):
+        load_platform(tmp_path)
+
+
+def test_weibo_external_skill_and_snapshot_inputs_are_declared(tmp_path):
+    from pap.readiness import check_job
+
+    manifest = Path(__file__).resolve().parents[1] / "agents/world-historian/agent.yaml"
+    jobs = {job.name: job for job in load_spec(manifest).jobs}
+    env = {"HOME": str(tmp_path), "PATH": "tools"}
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for tool in ("bash", "python3", "dirname", "mkdir"):
+        (tools / tool).touch(mode=0o755)
+    archive = jobs["weibo-archive-daily"]
+    missing = check_job(tmp_path, archive, env=env).missing
+    assert "command=opencli" in missing
+    assert "file=${HOME}/.openclaw/skills/weibo-archive/scripts/daily_run.py" in missing
+    assert all(str(tmp_path) not in reason for reason in missing)
+
+    snapshot = jobs["world-chronicle-snapshot"]
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/sync_chronicle_snapshot.sh").touch()
+    assert any("chronicle.sqlite" in reason for reason in check_job(tmp_path, snapshot, env=env).missing)
+    (tmp_path / "local.sqlite").touch()
+    env["PAP_CHRONICLE_DB"] = "local.sqlite"
+    assert check_job(tmp_path, snapshot, env=env).status == "ready"
+    (tools / "python3").chmod(0o644)
+    assert check_job(tmp_path, snapshot, env=env).missing == ("command=python3",)

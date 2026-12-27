@@ -66,6 +66,14 @@ The World Historian database defaults to `var/world-historian/chronicle.sqlite`.
 
 The Investment Specialist ledger defaults to `var/investment-specialist/ledger.sqlite` (or `${PAP_DATA_DIR}/investment-specialist/` when set); its watchlist, feeds, inbox, and snapshots all stay under that ignored directory. The optional online ingest stack (pdfplumber, pypdf, pypdfium2, feedparser, httpx — permissive licenses only) installs with `pip install -e '.[invest]'`; market quote backends (baostock/akshare/yfinance) are imported at runtime only when configured.
 
+### Job prerequisites
+
+Use `pap jobs` or `python3 scripts/install_agents.py --list-only` to inspect local prerequisites before enabling jobs. `pap validate` lists missing prerequisites for active jobs. Its `--json` output includes each job's `readiness` and `missing` fields. `pap tick --dry-run` includes the same checks for due jobs. Validation does not run commands, open the input files, contact services or verify logins.
+
+A command job checks its literal executable. Jobs can also declare lists of `requires_commands`, `requires_files`, `requires_dirs` and `requires_env`. Relative paths start at the repository root. In requirement paths, use `${HOME}`, `${PAP_ROOT}` or `${NAME:-relative/default}`. The actual command arguments are passed literally. Missing prerequisites yield `skipped` with failure kind `config` on both manual job runs and scheduled runs. A later slot checks again.
+
+For example, the Weibo job needs a separate global skill script, `opencli` and a configured browser bridge. To opt out on this machine, set `agents.world-historian.jobs.weibo-archive-daily.enabled: false` in `var/config/agents.yaml`. Remove that override to restore the manifest setting. A local override cannot activate a manifest-disabled job. This setting applies to new runs and leaves previously queued deliveries intact.
+
 ### Delivery recovery
 
 Immediate and scheduled sends share the same queue. A definite failure retries only the affected branch after five minutes. Readiness reminders are retired if a newer run supersedes them. `pap tick` exits nonzero for failed jobs, failed deliveries, retries, exhausted attempts, unknown outcomes or audit errors, including ticks that only process the queue. `pap runs RUN_ID` shows the model status and the latest delivery status of each branch separately.

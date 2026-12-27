@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from pap.readiness import check_job  # noqa: E402
 from pap.routing import resolve_route  # noqa: E402
 from pap.skill_install import sync_skills  # noqa: E402
 from pap.spec import AgentSpec, load_platform  # noqa: E402
@@ -46,8 +47,10 @@ def openclaw_workspace_dir(openclaw_home: Path, agent_name: str) -> Path:
     return openclaw_home / f"workspace-{agent_name}"
 
 
-def plan_jobs(spec: AgentSpec) -> list[dict]:
+def plan_jobs(spec: AgentSpec, root: Path | None = None) -> list[dict]:
     """Describe platform-owned jobs; the installer never creates cron jobs."""
+    if root is None:
+        root = spec.source_path.resolve().parents[2] if spec.source_path else Path.cwd()
     plan = []
     for job in spec.jobs:
         route = resolve_route(job)
@@ -60,6 +63,8 @@ def plan_jobs(spec: AgentSpec) -> list[dict]:
             "delivery": route.delivery,
             "session": route.session,
             "route": route.status,
+            "enabled": spec.enabled and job.enabled,
+            "readiness": check_job(root, job).describe(),
         })
     return plan
 
@@ -93,9 +98,10 @@ def cmd_list(specs: list[AgentSpec], root: Path, openclaw_home: Path) -> int:
         print(f"  OpenClaw workspace: {workspace_dir}")
         if not spec.proactive_enabled:
             print("  no platform jobs (proactive disabled)")
-        for job in plan_jobs(spec):
+        for job in plan_jobs(spec, root):
             print(f"  platform job {job['name']}: '{job['schedule']}' skill={job['skill']} "
                   f"delivery={job['delivery']} session={job['session']} route={job['route']} "
+                  f"enabled={job['enabled']} readiness={job['readiness']} "
                   f"args={json.dumps(job['args'], ensure_ascii=False)}")
         if not spec.enabled:
             print("  skill install skipped until enabled in var/config/agents.yaml")

@@ -48,6 +48,7 @@ spec:
         attach_to_session: false
         delivery: user-home
         runner: command
+        requires_files: [agents/investment-specialist/runtime/cli.py]
         command:
           - .venv/bin/python
           - agents/investment-specialist/runtime/cli.py
@@ -66,6 +67,7 @@ spec:
         attach_to_session: false
         delivery: user-home
         runner: command
+        requires_files: [agents/investment-specialist/runtime/cli.py]
         command:
           - .venv/bin/python
           - agents/investment-specialist/runtime/cli.py
@@ -91,6 +93,9 @@ spec:
         attach_to_session: false
         delivery: local
         runner: command
+        requires_files:
+          - agents/investment-specialist/runtime/cli.py
+          - "${PAP_DATA_DIR:-var}/investment-specialist/ledger.sqlite"
         command:
           - .venv/bin/python
           - agents/investment-specialist/runtime/cli.py

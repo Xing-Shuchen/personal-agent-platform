@@ -24,6 +24,7 @@ spec:
         attach_to_session: false
         delivery: local
         runner: command
+        requires_files: [agents/personal-data-sync/runtime/cli.py]
         command:
           - .venv/bin/python
           - agents/personal-data-sync/runtime/cli.py
@@ -41,6 +42,7 @@ spec:
         attach_to_session: false
         delivery: local
         runner: command
+        requires_files: [agents/personal-data-sync/runtime/cli.py]
         command:
           - .venv/bin/python
           - agents/personal-data-sync/runtime/cli.py
@@ -56,6 +58,7 @@ spec:
         attach_to_session: false
         delivery: user-home
         runner: command
+        requires_files: [agents/personal-data-sync/runtime/cli.py]
         command:
           - .venv/bin/python
           - agents/personal-data-sync/runtime/cli.py

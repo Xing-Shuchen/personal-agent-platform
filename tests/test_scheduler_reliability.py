@@ -535,3 +535,69 @@ def test_reminder_reuses_outbox_receipt_after_lost_scheduler_update(tmp_path, mo
     again = scheduler.tick(tmp_path, now=NOW + timedelta(minutes=1), sender=send)
     assert again[0].delivery == "notified" and len(sent) == 1
     assert state(tmp_path)["jobs"][KEY]["notify_signature"]
+
+
+def test_command_readiness_shared_by_preview_manual_and_timer(tmp_path, monkeypatch, capsys):
+    from pap import run
+    from scripts.install_agents import main as install
+
+    private_input = tmp_path / "private-location"
+    monkeypatch.setenv("DEMO_INPUT", str(private_input))
+    monkeypatch.setenv("PATH", "tools")
+    platform(tmp_path, runner="command", command=["tools/demo", "run"],
+             requires_commands=["helper"], requires_files=["${DEMO_INPUT}/source", "${PAP_ROOT}/wrapper"],
+             requires_dirs=["${DEMO_INPUT}"])
+    args = ["--root", str(tmp_path)]
+    assert cli.main(["validate", *args, "--json"]) == 0
+    job = json.loads(capsys.readouterr().out)[0]["jobs"][0]
+    expected = ["command=tools/demo", "command=helper", "file=${DEMO_INPUT}/source",
+                "file=${PAP_ROOT}/wrapper", "dir=${DEMO_INPUT}"]
+    assert job["readiness"] == "unconfigured" and job["missing"] == expected
+    for command in (["jobs"], ["validate"], ["tick", "--dry-run", "--now", NOW.isoformat()]):
+        assert cli.main([*command, *args]) == 0
+        text = capsys.readouterr().out
+        assert "readiness=unconfigured" in text and all(item in text for item in expected)
+        assert str(private_input) not in text
+    assert install([*args, "--openclaw-home", str(tmp_path / "empty"), "--list-only"]) == 0
+    assert "readiness=unconfigured" in capsys.readouterr().out
+    assert not (tmp_path / "var/state").exists()
+
+    calls = []
+    def fake(cmd, **options):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "NO_REPLY", "")
+    actual = run.invoke
+    monkeypatch.setattr(run, "invoke", lambda **kw: actual(**kw, command_runner=fake))
+    assert cli.main(["job", "run", KEY, *args]) == 0
+    assert "Missing job prerequisites" in capsys.readouterr().err
+    batch = scheduler.tick(tmp_path, now=NOW, command_runner=fake)
+    assert not batch.failed and batch[0].run.status == "skipped" and calls == []
+    completed = [r for r in records(tmp_path) if r["event"] == "run.completed"]
+    assert len(completed) == 2 and all(r["failure_kind"] == "config" for r in completed)
+    assert all(not r["retryable"] and str(private_input) not in r["error"] for r in completed)
+
+    private_input.mkdir()
+    (private_input / "source").touch()
+    (tmp_path / "wrapper").touch()
+    (tmp_path / "tools").mkdir()
+    for binary in ("helper", "demo"):
+        path = tmp_path / "tools" / binary
+        path.write_text("never execute in readiness checks")
+        path.chmod(0o755)
+    assert cli.main(["jobs", *args]) == 0
+    assert "readiness=ready" in capsys.readouterr().out
+    assert cli.main(["job", "run", KEY, *args]) == 0
+    next_slot, = scheduler.tick(tmp_path, now=NOW + timedelta(minutes=1), command_runner=fake)
+    assert next_slot.run.status == "success" and calls == [["tools/demo", "run"]] * 2
+
+
+def test_local_job_opt_out_keeps_siblings_and_blocks_manual_runs(tmp_path, capsys):
+    platform(tmp_path, second=True)
+    config = tmp_path / "var/config/agents.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("agents:\n  sample:\n    enabled: true\n    jobs:\n      job: {enabled: false}\n")
+    preview, = scheduler.tick(tmp_path, now=NOW, dry_run=True)
+    assert preview.job_key == "sample/next"
+    assert cli.main(["job", "run", KEY, "--root", str(tmp_path)]) == 2
+    assert "disabled" in capsys.readouterr().err
+    assert not (tmp_path / "var/state/runs.jsonl").exists()

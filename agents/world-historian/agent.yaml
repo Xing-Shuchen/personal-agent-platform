@@ -32,6 +32,7 @@ spec:
         attach_to_session: false
         delivery: local
         runner: command
+        requires_files: [agents/world-historian/runtime/cli.py]
         command:
           - .venv/bin/python
           - agents/world-historian/runtime/cli.py
@@ -44,6 +45,10 @@ spec:
         attach_to_session: false
         delivery: local
         runner: command
+        requires_commands: [python3, mkdir, dirname]
+        requires_files:
+          - scripts/sync_chronicle_snapshot.sh
+          - "${PAP_CHRONICLE_DB:-var/world-historian/chronicle.sqlite}"
         command:
           - bash
           - scripts/sync_chronicle_snapshot.sh
@@ -119,6 +124,10 @@ spec:
         attach_to_session: false
         delivery: user-home
         runner: command
+        requires_commands: [/usr/bin/python3, opencli]
+        requires_files:
+          - scripts/weibo-archive-daily.sh
+          - "${HOME}/.openclaw/skills/weibo-archive/scripts/daily_run.py"
         command:
           - bash
           - scripts/weibo-archive-daily.sh
@@ -126,6 +135,19 @@ spec:
         schedule: "0 3 * * *"
         timezone: Asia/Shanghai
         skill: zhihu-collections
+        requires_commands:
+          - "${HOME}/.local/bin/zhihu"
+          - "${HOME}/.local/share/uv/tools/pyzhihu-cli/bin/python"
+          - python3
+          - bash
+          - git
+        requires_dirs: ["${HOME}/.zhihu-cli"]
+        requires_files:
+          - "${HOME}/.zhihu-cli/pull_collections_to_vault.py"
+          - "${HOME}/.zhihu-cli/commit_collections.sh"
+          - "${HOME}/.openclaw/skills/zhihu-tagging/tools/tag_new.py"
+          - "${HOME}/.openclaw/skills/zhihu-tagging/tools/postprocess_batch.py"
+          - "${HOME}/.openclaw/skills/zhihu-tagging/tools/final_report.py"
         args: {}
         attach_to_session: false
         delivery: user-home
