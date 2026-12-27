@@ -36,6 +36,39 @@ function status(row: SessionRow, active: readonly string[] | null, hasActive: bo
   return 'unknown';
 }
 
+function activity(row: SessionRow, previous?: FloorAgent['work']) {
+  const hasList = Object.hasOwn(row, 'activeRunIds');
+  const hasFlag = Object.hasOwn(row, 'hasActiveRun');
+  const flag = bool(row.hasActiveRun);
+  const terminal = outcome(row);
+  const changed = hasList || hasFlag || Object.hasOwn(row, 'status') || Object.hasOwn(row, 'lastRunId');
+  if (!changed && previous) {
+    return { active: previous.activeRunIds, hasActive: previous.hasActiveRun,
+      latest: previous.latestOutcome, nextStatus: previous.status, conflict: false };
+  }
+  let active: readonly string[] | null = null;
+  let conflict = false;
+  if (hasList) {
+    if (Array.isArray(row.activeRunIds) && row.activeRunIds.every(id => typeof id === 'string' && id.length)) {
+      active = [...new Set<string>(row.activeRunIds)];
+      conflict = (flag !== null && flag !== (active.length > 0)) ||
+        (terminal?.runId != null && active.includes(terminal.runId));
+    } else if (row.activeRunIds != null) conflict = true;
+  } else if (terminal && previous?.activeRunIds && flag !== false) {
+    // A named terminal event ends just that run. Do not end parallel runs.
+    const remaining = previous.activeRunIds.filter(id => id !== terminal.runId);
+    if (remaining.length || flag !== true) active = remaining;
+  } else if ((flag === true || (!hasFlag && row.status === 'running')) &&
+      previous?.activeRunIds?.length && !Object.hasOwn(row, 'lastRunId')) {
+    active = previous.activeRunIds;
+  }
+  const hasActive = active === null ? flag : active.length > 0;
+  if (row.status === 'running' && hasActive === false) conflict = true;
+  return { active, hasActive, latest: terminal,
+    nextStatus: status(row, active, hasActive, terminal), conflict };
+}
+
+
 /** Produce only whitelisted metadata. Raw messages, paths, tool arguments and tokens never cross this boundary. */
 export function normalizeSessionRow(row: SessionRow, gatewayId: string, observedAtMs: number,
   binding: DisplayBinding = {}, previous?: FloorAgent, complete = true): FloorAgent {
@@ -44,13 +77,8 @@ export function normalizeSessionRow(row: SessionRow, gatewayId: string, observed
   const id = floorId(gatewayId, owner, row.key);
   const sessionId = string(row.sessionId);
   const sameInstance = sessionId !== null && previous?.session.sessionId === sessionId && previous?.id === id;
-  const active = Object.hasOwn(row, 'activeRunIds')
-    ? Array.isArray(row.activeRunIds) && row.activeRunIds.every(x => typeof x === 'string') ? [...row.activeRunIds] : null
-    : complete ? null : sameInstance ? previous!.work.activeRunIds : null;
-  const hasActive = Object.hasOwn(row, 'hasActiveRun') ? bool(row.hasActiveRun) :
-    complete ? null : sameInstance ? previous!.work.hasActiveRun : null;
-  const latest = outcome(row) ?? (complete || !sameInstance ? null : previous!.work.latestOutcome);
-  const nextStatus = status(row, active, hasActive, latest);
+  const { active, hasActive, latest, nextStatus, conflict } = activity(row,
+    !complete && sameInstance ? previous!.work : undefined);
   const evidence: ObservationEvidence[] = [{ source: complete ? 'session_snapshot' : 'session_delta', reference: `${id}:${observedAtMs}`, sourceAtMs: number(row.snapshotAt) ?? number(row.updatedAt), observedAtMs }];
   return {
     id, session: { gatewayId, key: row.key, agentId: owner, sessionId },
@@ -67,6 +95,6 @@ export function normalizeSessionRow(row: SessionRow, gatewayId: string, observed
     usage: { inputTokens: number(row.inputTokens), outputTokens: number(row.outputTokens), totalTokens: number(row.totalTokens), totalTokensFresh: bool(row.totalTokensFresh), contextTokens: number(row.contextTokens) },
     progress: sameInstance ? previous!.progress : null, lastMessagePreview: null,
     metadataUpdatedAtMs: number(row.updatedAt), lastActivityAtMs: number(row.lastActivityAt),
-    lastInteractionAtMs: number(row.lastInteractionAt), lastVerifiedAtMs: observedAtMs, freshness: 'fresh'
+    lastInteractionAtMs: number(row.lastInteractionAt), lastVerifiedAtMs: observedAtMs, freshness: conflict ? 'stale' : 'fresh'
   };
 }

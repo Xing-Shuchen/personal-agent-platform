@@ -259,10 +259,9 @@ export class GatewayObserver {
     if (!newerRow(this.rowClocks.get(id), clock)) return;
     const event = payload as Record<string, unknown>;
     const projected = { ...candidate };
-    if (!Object.hasOwn(projected, 'activeRunIds') && Object.hasOwn(event, 'activeRunIds'))
-      projected.activeRunIds = event.activeRunIds;
-    if (!Object.hasOwn(projected, 'hasActiveRun') && Object.hasOwn(event, 'hasActiveRun'))
-      projected.hasActiveRun = event.hasActiveRun;
+    for (const key of ['activeRunIds', 'hasActiveRun', 'status', 'lastRunId']) {
+      if (!Object.hasOwn(projected, key) && Object.hasOwn(event, key)) projected[key] = event[key];
+    }
     let agent = normalizeSessionRow(projected, this.config.gatewayId, Date.now(),
       this.config.bindings?.[candidate.agentId] ?? {}, previous, false);
     for (const [runId, terminal] of this.chatTerminals) {
