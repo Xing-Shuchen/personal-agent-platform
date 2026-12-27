@@ -210,7 +210,11 @@ def test_delivery_at_or_after_clock_delivers_immediately(tmp_path, monkeypatch):
     )
     assert result[0].delivery == "sent"
     assert len(sent) == 1
-    assert not (tmp_path / "var/state/delivery-queue.json").exists()
+    queue = json.loads((tmp_path / "var/state/delivery-queue.json").read_text())
+    assert queue["entries"] == []
+    receipt, = queue["receipts"].values()
+    assert receipt["status"] == "sent" and receipt["attempts"] == 1
+    assert "response" not in receipt and "target" not in receipt
 
 
 def test_slot_jitter_is_stable_and_stays_within_five_minutes():

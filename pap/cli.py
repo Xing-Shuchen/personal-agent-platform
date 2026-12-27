@@ -195,6 +195,7 @@ def _cmd_delivery(args: argparse.Namespace) -> int:
         else:
             results = [scheduler_mod.resolve_delivery(
                 root, args.message_id, args.outcome, run_log=_path_under(root, args.runs),
+                state_path=_path_under(root, args.state),
             )]
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -227,16 +228,21 @@ def _cmd_tick(args: argparse.Namespace) -> int:
     except (spec_mod.SpecError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    failed = False
+    for delivery in results.deferred:
+        print(f"{delivery.job_key or '-'}\t{delivery.run_id or '-'}\tbranch={delivery.branch or '-'}"
+              f"\tmessage_id={delivery.message_id or '-'}\tattempts={delivery.attempts}"
+              f"\tdelivery={delivery.status}\terror={delivery.error or delivery.audit_error or '-'}")
     for item in results:
         run_id = item.run.run_id if item.run else "-"
         status = item.run.status if item.run else "due"
         print(f"{item.job_key}\t{item.slot}\t{status}\t{run_id}\tdelivery={item.delivery}")
-        if item.run and item.run.status not in {"success", "not_ready"}:
-            failed = True
-        if item.delivery in {"failed", "unconfigured", "tick-error"}:
-            failed = True
-    return 1 if failed else 0
+        for outcome in item.deliveries:
+            if outcome.failed:
+                print(f"{item.job_key}\tbranch={outcome.branch}\tmessage_id={outcome.message_id or '-'}"
+                      f"\tstatus={outcome.status}\terror={outcome.error or '-'}", file=sys.stderr)
+        if item.audit_error:
+            print(f"{item.job_key}\taudit_error={item.audit_error}", file=sys.stderr)
+    return int(results.failed)
 
 
 def _cmd_runs(args: argparse.Namespace) -> int:
@@ -418,6 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     resolve.add_argument("--outcome", choices=["sent", "not-sent"], required=True)
     resolve.add_argument("--root", default=".")
     resolve.add_argument("--runs", type=Path, default=run_mod.DEFAULT_RUN_LOG)
+    resolve.add_argument("--state", type=Path, default=scheduler_mod.DEFAULT_SCHEDULER_STATE)
     resolve.set_defaults(func=_cmd_delivery)
 
     p_runs = sub.add_parser("runs", help="inspect append-only run history")

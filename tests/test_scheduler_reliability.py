@@ -188,3 +188,262 @@ def test_broken_queue_and_audit_do_not_strand_reserved_slots(tmp_path, monkeypat
     assert jobs[KEY]["last_status"] == "failed"
     assert jobs["sample/next"]["last_status"] == "success"
     assert next(path.parent.glob(path.name + ".corrupt-*")).read_bytes() == b"{"
+
+
+def tick_cli(root, now=NOW, *extra):
+    return cli.main(["tick", "--root", str(root), "--now", now.isoformat(), *extra])
+
+
+def test_mixed_outcomes_exit_nonzero_and_retry_only_the_failed_branch(tmp_path, monkeypatch, capsys):
+    from pap.run import runs
+
+    platform(tmp_path, schedule="0 10 * * *", delivery="user-home", split=True)
+    invoked = []
+    def invoke(**kwargs):
+        invoked.append(kwargs["trigger"]["job_id"])
+        return done("split", text="first\n[[POLITICS]]\nsecond")
+    sent = []
+    def send(response, **kwargs):
+        sent.append((response, kwargs["target"]))
+        return "failed" if len(sent) == 1 else "sent"
+    monkeypatch.setattr(scheduler, "invoke", invoke)
+    monkeypatch.setattr(scheduler, "_send_message", send)
+    assert tick_cli(tmp_path) == 1
+    assert "failed+politics-deferred" in capsys.readouterr().out
+    job = state(tmp_path)["jobs"][KEY]
+    assert job["last_status"] == "success"
+    assert job["last_deliveries"] == {"general": "failed", "politics": "deferred"}
+    path = tmp_path / scheduler.DEFAULT_DELIVERY_QUEUE
+    initial = json.loads(path.read_text())["entries"]
+    assert {r["branch"]: r["attempts"] for r in initial} == {"general": 1, "politics": 0}
+    assert len({r["message_id"] for r in initial}) == 2
+
+    batch = scheduler.tick(tmp_path, now=NOW + timedelta(minutes=1))
+    assert not batch and not batch.failed
+    progress, = batch.deferred
+    assert (progress.branch, progress.status) == ("politics", "deferred-sent")
+    history, = runs(tmp_path / "var/state/runs.jsonl")
+    assert history["deliveries"] == {"general": "failed", "politics": "deferred-sent"}
+    assert "failed" in history["delivery"]
+    assert state(tmp_path)["jobs"][KEY]["last_deliveries"] == history["deliveries"]
+    assert tick_cli(tmp_path, NOW + scheduler.DELIVERY_RETRY_DELAY) == 0
+    assert "deferred-sent" in capsys.readouterr().out
+    assert invoked == [KEY]
+    assert sent == [("first", "primary"), ("second", "alternate"), ("first", "primary")]
+    assert not json.loads(path.read_text())["entries"]
+    assert state(tmp_path)["jobs"][KEY]["last_deliveries"] == {
+        "general": "deferred-sent", "politics": "deferred-sent",
+    }
+
+
+def test_immediate_claim_precedes_send_and_timeout_needs_manual_check(tmp_path, monkeypatch):
+    platform(tmp_path, schedule="0 10 * * *", delivery="user-home")
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: done("uncertain"))
+    queue = tmp_path / scheduler.DEFAULT_DELIVERY_QUEUE
+    attempts = []
+    def send(command, **kwargs):
+        record, = json.loads(queue.read_text())["entries"]
+        attempts.append((record["status"], record["attempts"], record["message_id"]))
+        raise subprocess.TimeoutExpired(command, 60)
+    batch = scheduler.tick(tmp_path, now=NOW, sender=send)
+    assert batch.failed
+    item, = batch
+    assert item.run.status == "success"
+    result, = item.deliveries
+    assert result.status == "unknown" and result.failed
+    assert attempts == [("sending", 1, result.message_id)]
+    scheduler.tick(tmp_path, now=NOW + timedelta(hours=1), sender=send)
+    assert len(attempts) == 1
+    assert cli.main(["delivery", "resolve", result.message_id, "--outcome", "sent",
+                     "--root", str(tmp_path)]) == 0
+    assert state(tmp_path)["jobs"][KEY]["last_deliveries"] == {"general": "deferred-sent"}
+
+
+def test_queue_only_retries_and_expiration_set_exit_code_without_rerunning_job(tmp_path, monkeypatch,
+                                                                              capsys):
+    platform(tmp_path, schedule="0 10 * * *", delivery="user-home")
+    calls = []
+    def fail(response, **kwargs):
+        calls.append(kwargs.get("message_id"))
+        return "failed"
+    monkeypatch.setattr(scheduler, "_send_message", fail)
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: done("run", text="private-body"))
+    assert tick_cli(tmp_path) == 1
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: pytest.fail("do not regenerate a delivery"))
+    for i in range(1, scheduler.MAX_DELIVERY_ATTEMPTS):
+        when = NOW + i * scheduler.DELIVERY_RETRY_DELAY
+        assert tick_cli(tmp_path, when, "--dry-run") == 0 and len(calls) == i
+        assert tick_cli(tmp_path, when) == 1
+    output = capsys.readouterr().out
+    assert "deferred-retrying" in output and "deferred-expired" in output
+    assert "private-body" not in output and "primary" not in output
+    assert calls[0] and len(set(calls)) == 1 and len(calls) == scheduler.MAX_DELIVERY_ATTEMPTS
+    job = state(tmp_path)["jobs"][KEY]
+    assert job["last_status"] == "success" and job["last_delivery"] == "deferred-expired"
+    assert tick_cli(tmp_path, NOW + timedelta(hours=1)) == 0
+    assert len(calls) == scheduler.MAX_DELIVERY_ATTEMPTS
+
+
+def test_old_queue_result_cannot_change_newer_slot(tmp_path, monkeypatch):
+    platform(tmp_path, schedule="0,1 10 * * *", delivery="user-home")
+    replies = iter([done("older"), done("newer")])
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: next(replies))
+    monkeypatch.setattr(scheduler, "_send_message",
+                        lambda *a, **k: "failed" if k["run_id"] == "older" else "sent")
+    scheduler.tick(tmp_path, now=NOW)
+    scheduler.tick(tmp_path, now=NOW + timedelta(minutes=1))
+    latest = state(tmp_path)["jobs"][KEY]
+    assert latest["last_run_id"] == "newer"
+    queue_only = scheduler.tick(tmp_path, now=NOW + scheduler.DELIVERY_RETRY_DELAY)
+    assert not queue_only and queue_only.failed
+    assert queue_only.deferred[0].status == "deferred-retrying"
+    assert state(tmp_path)["jobs"][KEY] == latest
+
+
+def test_notify_failure_is_visible_and_does_not_suppress_next_attempt(tmp_path, monkeypatch):
+    platform(tmp_path, notify={"target": "target", "account": "account", "channel": "local"})
+    monkeypatch.setattr(scheduler, "invoke",
+                        lambda **_: done("r", status="not_ready", text="NOT_READY", error="missing"))
+    sent = []
+    def send(*args, **kwargs):
+        sent.append(1)
+        return "failed" if len(sent) == 1 else "sent"
+    monkeypatch.setattr(scheduler, "_send_message", send)
+    assert tick_cli(tmp_path) == 1
+    assert tick_cli(tmp_path, NOW + timedelta(minutes=1)) == 0
+    assert len(sent) == 2
+
+
+def test_queue_error_fails_cli_but_still_settles_current_job(tmp_path, monkeypatch, capsys):
+    platform(tmp_path, schedule="0 10 * * *")
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: done("good"))
+    path = tmp_path / scheduler.DEFAULT_DELIVERY_QUEUE
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{}")
+    assert tick_cli(tmp_path) == 1
+    assert "queue-error" in capsys.readouterr().out
+    assert state(tmp_path)["jobs"][KEY]["last_run_id"] == "good"
+
+
+def test_enqueue_error_in_one_branch_does_not_fail_model_or_skip_its_sibling(tmp_path, monkeypatch):
+    from pap.delivery import DeliveryQueue
+
+    platform(tmp_path, schedule="0 10 * * *", delivery="user-home", split=True)
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: done("split", text="a\n[[POLITICS]]\nb"))
+    enqueue = DeliveryQueue.enqueue
+    def partially_broken(self, **kwargs):
+        if kwargs["branch"] == "politics":
+            raise OSError("offline")
+        return enqueue(self, **kwargs)
+    monkeypatch.setattr(DeliveryQueue, "enqueue", partially_broken)
+    calls = []
+    def send(command, **kwargs):
+        calls.append(command[-1])
+        return subprocess.CompletedProcess(command, 0, "", "")
+    batch = scheduler.tick(tmp_path, now=NOW, sender=send)
+    assert batch.failed and batch[0].run.status == "success"
+    assert calls == ["a"]
+    assert {item.branch: item.status for item in batch[0].deliveries} == {
+        "general": "sent", "politics": "queue-error",
+    }
+
+
+def test_concurrent_drain_finishes_before_split_job_audit_and_settlement(tmp_path, monkeypatch):
+    from pap.run import runs
+
+    platform(tmp_path, schedule="0 10 * * *", delivery="user-home", split=True)
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: done("same", text="one\n[[POLITICS]]\ntwo"))
+    sent = []
+    def sender(command, **kwargs):
+        sent.append(command[-1])
+        if command[-1] == "one":
+            other = scheduler.tick(tmp_path, now=NOW + timedelta(minutes=1), sender=sender)
+            assert [r.status for r in other.deferred] == ["deferred-sent"]
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    batch = scheduler.tick(tmp_path, now=NOW, sender=sender)
+    assert sent == ["one", "two"] and not batch.failed
+    expected = {"general": "sent", "politics": "deferred-sent"}
+    assert state(tmp_path)["jobs"][KEY]["last_deliveries"] == expected
+    history, = runs(tmp_path / "var/state/runs.jsonl")
+    assert history["deliveries"] == expected
+    assert history["delivery"] == "sent+politics-deferred-sent"
+
+
+def test_missing_destination_can_be_configured_for_a_queued_retry(tmp_path, monkeypatch):
+    platform(tmp_path, schedule="0 10 * * *", delivery="user-home")
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: done("missing-route"))
+    monkeypatch.delenv("PAP_OPENCLAW_DELIVERY_TARGET")
+    sent = []
+    def sender(command, **kwargs):
+        sent.append(command[command.index("--target") + 1])
+        return subprocess.CompletedProcess(command, 0, "", "")
+    batch = scheduler.tick(tmp_path, now=NOW, sender=sender)
+    assert batch.failed and batch[0].delivery == "unconfigured" and not sent
+    monkeypatch.setenv("PAP_OPENCLAW_DELIVERY_TARGET", "new-route")
+    retry = scheduler.tick(tmp_path, now=NOW + scheduler.DELIVERY_RETRY_DELAY, sender=sender)
+    assert not retry.failed and retry.deferred[0].status == "deferred-sent"
+    assert sent == ["new-route"]
+
+
+def test_failed_immediate_audit_does_not_convert_delivery_to_a_rerun(tmp_path, monkeypatch):
+    platform(tmp_path, schedule="0 10 * * *", delivery="user-home")
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: done("one"))
+    def broken(*args, **kwargs):
+        raise OSError("read-only log")
+    monkeypatch.setattr(scheduler, "append_jsonl", broken)
+    sent = []
+    def sender(command, **kwargs):
+        sent.append(command[-1])
+        return subprocess.CompletedProcess(command, 0, "", "")
+    batch = scheduler.tick(tmp_path, now=NOW, sender=sender)
+    assert batch.failed and batch[0].audit_error == "OSError"
+    assert batch[0].run.status == "success" and batch[0].delivery == "sent"
+    assert state(tmp_path)["jobs"][KEY]["last_status"] == "success"
+    assert not scheduler.tick(tmp_path, now=NOW + scheduler.DELIVERY_RETRY_DELAY, sender=sender)
+    assert sent == ["reply"]
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_queued_reminder_retries_only_while_still_relevant(tmp_path, monkeypatch, recovered):
+    platform(tmp_path, schedule="0,1 10 * * *" if recovered else "0 10 * * *",
+             notify={"target": "target", "account": "account", "channel": "local"})
+    replies = iter([done("old", status="not_ready", text="NOT_READY", error="unavailable"),
+                    done("recovered")])
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: next(replies))
+    sent = []
+    def send(command, **kwargs):
+        sent.append(command[-1])
+        return subprocess.CompletedProcess(command, int(len(sent) == 1), "", "")
+    first = scheduler.tick(tmp_path, now=NOW, sender=send)
+    assert first.failed and first[0].delivery == "notify-failed"
+    assert scheduler.list_deliveries(tmp_path)[0].branch == "notify"
+    if recovered:
+        scheduler.tick(tmp_path, now=NOW + timedelta(minutes=1), sender=send)
+    retry = scheduler.tick(tmp_path, now=NOW + scheduler.DELIVERY_RETRY_DELAY, sender=send)
+    assert not retry.failed
+    if recovered:
+        assert len(sent) == 1 and state(tmp_path)["jobs"][KEY]["last_status"] == "success"
+    else:
+        assert sent == [sent[0], sent[0]]
+        assert state(tmp_path)["jobs"][KEY]["notify_signature"]
+    assert not scheduler.list_deliveries(tmp_path)
+
+
+def test_unknown_reminder_does_not_repeat_for_the_same_reason(tmp_path, monkeypatch):
+    platform(tmp_path, notify={"target": "target", "account": "account", "channel": "local"})
+    replies = iter([done(str(i), status="not_ready", text="NOT_READY", error="missing") for i in range(3)])
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: next(replies))
+    sent = []
+    def send(command, **kwargs):
+        sent.append(command[-1])
+        raise subprocess.TimeoutExpired(command, 60)
+    for n in range(2):
+        batch = scheduler.tick(tmp_path, now=NOW + timedelta(minutes=n), sender=send)
+        assert batch.failed and batch[0].delivery == "notify-unknown"
+    assert len(sent) == 1
+    pending, = scheduler.list_deliveries(tmp_path)
+    assert cli.main(["delivery", "resolve", pending.message_id, "--outcome", "sent",
+                     "--root", str(tmp_path)]) == 0
+    assert not scheduler.tick(tmp_path, now=NOW + timedelta(minutes=2), sender=send).failed
+    assert len(sent) == 1

@@ -62,6 +62,8 @@ The Investment Specialist ledger defaults to `var/investment-specialist/ledger.s
 
 ### Delivery recovery
 
+Immediate and scheduled sends share the same queue. A definite failure retries only the affected branch after five minutes. Readiness reminders are retired if a newer run supersedes them. `pap tick` exits nonzero for failed jobs, failed deliveries, retries, exhausted attempts, unknown outcomes or audit errors, including ticks that only process the queue. `pap runs RUN_ID` shows the model status and the latest delivery status of each branch separately.
+
 Each queued branch has a stable message ID. PAP records each attempt before calling OpenClaw, retains up to 1,024 recent receipts without message text or recipient, and preserves damaged queues beside the original as `delivery-queue.json.corrupt-*`. The queue contains private content. Keep it and any recovery files under ignored `var/state/`.
 
 Use `pap delivery list` to see outstanding message IDs and statuses. A timeout or an interrupted send can leave an `unknown` outcome. PAP will not retry it automatically. Check the channel history first. Run `pap delivery resolve ID --outcome sent` to acknowledge delivery, or `pap delivery resolve ID --outcome not-sent` to allow the next eligible retry within the three-attempt budget. Neither command sends a message.

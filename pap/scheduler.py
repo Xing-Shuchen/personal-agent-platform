@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
-from .delivery import DELIVERY_RETRY_DELAY, MAX_DELIVERY_ATTEMPTS, DeliveryQueue, DeliveryResult
+from .delivery import (
+    DELIVERY_RETRY_DELAY, MAX_DELIVERY_ATTEMPTS, DeliveryQueue, DeliveryResult,
+    delivery_summary, merge_deliveries, message_id as delivery_id,
+)
 from .run import RunResult, invoke, is_retryable, normalize_terminal_response
 from .schedule import matches_schedule
 from .spec import AgentSpec, ProactiveJob, load_platform, parse_deliver_at
@@ -152,6 +155,26 @@ class TickResult:
     slot: str
     run: RunResult | None
     delivery: str
+    deliveries: tuple[DeliveryResult, ...] = ()
+    audit_error: str = ""
+
+    @property
+    def failed(self) -> bool:
+        return (bool(self.audit_error) or self.delivery in {"tick-error", "claim-lost"}
+                or (self.run is not None and self.run.status not in {"success", "not_ready"})
+                or any(outcome.failed for outcome in self.deliveries))
+
+
+class TickBatch(list[TickResult]):
+    """Iterate newly run jobs as before. Queue-only ticks can also fail."""
+
+    def __init__(self, *, deferred: list[DeliveryResult] | None = None):
+        super().__init__()
+        self.deferred = deferred or []
+
+    @property
+    def failed(self) -> bool:
+        return any(result.failed for result in self) or any(item.failed for item in self.deferred)
 
 
 def _retry_at(entry: dict[str, Any]) -> datetime | None:
@@ -180,7 +203,7 @@ def _reserve_slot(due: DueJob, entry: dict[str, Any], now: datetime) -> None:
         "attempts": int(entry.get("attempts", 0)) + 1,
     })
     for key in ("last_failure_kind", "last_failure_class", "last_retryable", "last_delivery",
-                "last_finished_at", "last_deliveries"):
+                "last_finished_at", "last_deliveries", "pending_notify_id", "pending_notify_signature"):
         entry.pop(key, None)
 
 
@@ -214,6 +237,11 @@ def _settle_slot(path: Path, due: DueJob, fields: dict[str, Any]) -> bool:
         entry = _owned_slot(state, due)
         if entry is None:
             return False
+        if "last_deliveries" in fields:
+            fields["last_deliveries"] = merge_deliveries(
+                entry.get("last_deliveries", {}), fields["last_deliveries"],
+            )
+            fields["last_delivery"] = delivery_summary(fields["last_deliveries"])
         entry.update(fields)
         if entry is state["jobs"][due.key]:
             if entry["last_status"] == "success":
@@ -422,12 +450,14 @@ def _send_message(
                  execution=message_execution, outcome={"status": "error"},
                  duration_ms=(time.monotonic() - started) * 1000,
                  error={"type": type(exc).__name__}, attributes=message_metadata)
-        return "unknown" if isinstance(exc, subprocess.TimeoutExpired) else "failed"
+        return "failed" if isinstance(exc, (FileNotFoundError, PermissionError)) else "unknown"
     _observe("pap.message.send", kind="action", phase="completed" if sent.returncode == 0 else "failed",
              severity="INFO" if sent.returncode == 0 else "ERROR", execution=message_execution,
              outcome={"status": "ok" if sent.returncode == 0 else "error"},
              duration_ms=(time.monotonic() - started) * 1000,
              attributes={**message_metadata, "exit_code": sent.returncode})
+    if sent.returncode < 0:  # killed after a possible remote acknowledgement
+        return "unknown"
     return "sent" if sent.returncode == 0 else "failed"
 
 
@@ -443,6 +473,14 @@ def _deliver(
     """Deliver user-facing run output through the OpenClaw Gateway CLI."""
     # Defense in depth for callers or older records that bypassed invoke().
     response, _ = normalize_terminal_response(result.response)
+    disposition = _disposition(result, job, response)
+    if disposition:
+        return disposition
+    return _send_message(response, run_id=result.run_id, target=target,
+                         channel=channel, account=account, sender=sender)
+
+
+def _disposition(result: RunResult, job: ProactiveJob, response: str) -> str | None:
     if result.status != "success":
         return "not-attempted"
     if not response or _intentional_silence(response):
@@ -453,8 +491,7 @@ def _deliver(
         return "leaked-suppressed"
     if job.delivery == "local":
         return "local"
-    return _send_message(response, run_id=result.run_id, target=target,
-                         channel=channel, account=account, sender=sender)
+    return None
 
 
 def _delivery_deadline(job: ProactiveJob, completed_at: datetime) -> datetime:
@@ -471,7 +508,7 @@ def _queue_deferred_delivery(
     target: str | None = None, channel: str | None = None, account: str | None = None,
     branch: str = "general",
 ) -> str:
-    item = DeliveryQueue(path).enqueue(
+    item, _ = DeliveryQueue(path).enqueue(
         run_id=run_id, job_key=job_key, branch=branch, response=response,
         now=_now(), deliver_at=deliver_at, target=target, channel=channel, account=account,
     )
@@ -489,7 +526,7 @@ def _queue_error(exc: Exception, item: dict[str, Any] | None = None) -> Delivery
 
 def _send_claimed(
     queue: DeliveryQueue, attempt: dict[str, Any], now: datetime,
-    sender: Callable[..., subprocess.CompletedProcess[str]] | None,
+    sender: Callable[..., subprocess.CompletedProcess[str]] | None, *, immediate: bool = False,
 ) -> DeliveryResult:
     try:
         outcome = _send_message(
@@ -506,9 +543,12 @@ def _send_claimed(
         settled = queue.finish(attempt, outcome, now)
     except Exception as exc:
         # The durable sending claim blocks automatic replay if the ack write failed.
-        return DeliveryResult.from_entry(attempt, "deferred-unknown", error=type(exc).__name__)
-    status = "retrying" if settled["status"] == "pending" else settled["status"]
-    return DeliveryResult.from_entry(settled, f"deferred-{status}", error=error)
+        status = "unknown" if immediate else "deferred-unknown"
+        return DeliveryResult.from_entry(attempt, status, error=type(exc).__name__)
+    status = settled["status"]
+    if status == "pending":
+        status = outcome if immediate else "retrying"
+    return DeliveryResult.from_entry(settled, status if immediate else f"deferred-{status}", error=error)
 
 
 def _audit_delivery(run_log: Path, result: DeliveryResult, *, configured: bool) -> DeliveryResult:
@@ -516,6 +556,7 @@ def _audit_delivery(run_log: Path, result: DeliveryResult, *, configured: bool) 
         "event": "run.delivery", "run_id": result.run_id, "delivery": result.status,
         "delivery_target_configured": configured, "message_id": result.message_id,
         "branch": result.branch, "attempts": result.attempts, "delivery_error": result.error,
+        "deliveries": {result.branch: result.status},
     })
     return replace(result, audit_error=error)
 
@@ -523,6 +564,7 @@ def _audit_delivery(run_log: Path, result: DeliveryResult, *, configured: bool) 
 def _drain_deferred_deliveries(
     path: Path, *, now: datetime, run_log: Path, target: str | None,
     sender: Callable[..., subprocess.CompletedProcess[str]] | None,
+    state_path: Path | None = None,
 ) -> list[DeliveryResult]:
     queue = DeliveryQueue(path)
     try:
@@ -538,6 +580,16 @@ def _drain_deferred_deliveries(
             # An earlier entry might have spent a minute in the transport.
             claim_time = now + timedelta(seconds=int(time.monotonic() - started))
             try:
+                if item["branch"] == "notify" and state_path:
+                    latest = load_json(state_path).get("jobs", {}).get(item["job_key"], {})
+                    if latest.get("last_status") == "reserved":
+                        continue  # let this run recheck the readiness condition
+                    if latest.get("pending_notify_id") != item["message_id"]:
+                        retired = queue.supersede_reminder(item["message_id"], claim_time)
+                        if retired:
+                            stale = DeliveryResult.from_entry(retired, "deferred-superseded")
+                            results.append(_audit_delivery(run_log, stale, configured=True))
+                        continue
                 attempt = queue.claim(
                     item["message_id"], claim_time, target=target,
                     channel=os.environ.get("PAP_OPENCLAW_CHANNEL"),
@@ -558,11 +610,63 @@ def list_deliveries(root: Path) -> list[DeliveryResult]:
     return [DeliveryResult.from_entry(item, item["status"]) for item in entries]
 
 
-def resolve_delivery(root: Path, mid: str, outcome: str, *, run_log: Path) -> DeliveryResult:
+def resolve_delivery(root: Path, mid: str, outcome: str, *, run_log: Path,
+                     state_path: Path | None = None) -> DeliveryResult:
     item = DeliveryQueue(root / DEFAULT_DELIVERY_QUEUE).resolve(mid, outcome, _now())
     status = "retrying" if item["status"] == "pending" else item["status"]
     result = DeliveryResult.from_entry(item, f"deferred-{status}")
-    return _audit_delivery(run_log, result, configured=True)
+    result = _audit_delivery(run_log, result, configured=True)
+    return _record_delivery(state_path or root / DEFAULT_SCHEDULER_STATE, result)
+
+
+def _record_delivery(path: Path, result: DeliveryResult) -> DeliveryResult:
+    if not result.run_id or not path.exists():
+        return result
+    try:
+        with _locked_state(path) as state:
+            entry = state["jobs"].get(result.job_key, {})
+            reminder = result.branch == "notify" and entry.get("pending_notify_id") == result.message_id
+            if entry.get("last_run_id") == result.run_id or reminder:
+                if reminder and result.status == "deferred-sent":
+                    entry["notify_signature"] = entry.pop("pending_notify_signature")
+                    entry.pop("pending_notify_id", None)
+                branches = merge_deliveries(
+                    entry.get("last_deliveries", {}), {result.branch: result.status},
+                )
+                entry.update(last_deliveries=branches, last_delivery=delivery_summary(branches))
+    except (ValueError, OSError) as exc:
+        # The outbox receipt remains authoritative after a projection failure.
+        return replace(result, audit_error=type(exc).__name__)
+    return result
+
+
+def _submit_branch(
+    path: Path, *, run_id: str, job_key: str, branch: str, response: str, now: datetime,
+    target: str | None, channel: str | None, account: str | None,
+    sender: Callable[..., subprocess.CompletedProcess[str]] | None,
+    defer_until: datetime | None = None,
+) -> DeliveryResult:
+    queue = DeliveryQueue(path)
+    if defer_until is None:
+        channel = channel or os.environ.get("PAP_OPENCLAW_CHANNEL")
+        account = account or os.environ.get("PAP_OPENCLAW_ACCOUNT")
+    try:
+        item, claimed = queue.enqueue(
+            run_id=run_id, job_key=job_key, branch=branch, response=response,
+            deliver_at=defer_until or now, now=now, target=target, channel=channel, account=account,
+            immediate=defer_until is None,
+        )
+    except Exception as exc:
+        return _queue_error(exc, {
+            "run_id": run_id, "job_key": job_key, "branch": branch, "attempts": 0,
+            "message_id": delivery_id(run_id, job_key, branch),
+        })
+    if claimed:
+        return _send_claimed(queue, item, now, sender, immediate=True)
+    status = item["status"]
+    if status == "pending":
+        status = "deferred-retrying" if item["attempts"] else "deferred"
+    return DeliveryResult.from_entry(item, status)
 
 
 def _dispatch_due_job(
@@ -575,6 +679,7 @@ def _dispatch_due_job(
     target: str | None,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] | None,
     sender: Callable[..., subprocess.CompletedProcess[str]] | None,
+    now: datetime | None,
 ) -> TickResult:
     """Execute one reserved slot: invoke, deliver, and settle scheduler state."""
     if not _begin_dispatch(state_path, due):
@@ -606,92 +711,115 @@ def _dispatch_due_job(
         runner_backend=due.job.runner,
         command=due.job.command,
     )
-    if _owned_slot(load_json(state_path), due) is None:
+    # Link the run before publishing branches. A concurrent worker can drain
+    # one while this tick is still sending another.
+    with _locked_state(state_path) as state:
+        slot = _owned_slot(state, due)
+        if slot is not None:
+            slot["last_run_id"] = result.run_id
+    if slot is None:
         _append_audit(run_log, {"event": "run.delivery", "run_id": result.run_id,
                                "delivery": "claim-lost", "claim_id": due.claim_id})
         return TickResult(due.key, due.slot.isoformat(timespec="minutes"), result, "claim-lost")
     target = due.job.delivery_target or target
-    channel = due.job.delivery_channel or None
-    account = due.job.delivery_account or None
+    if result.status == "not_ready" and due.job.notify:
+        outcomes = (_notify(due, result, state_path=state_path, path=delivery_queue_path,
+                            now=now or _now(), sender=sender),)
+    else:
+        result, outcomes = _route_output(
+            due, result, path=delivery_queue_path, target=target, now=now or _now(), sender=sender,
+        )
+    branches = {outcome.branch: outcome.status for outcome in outcomes}
+    delivery = delivery_summary(branches)
+    audit_error = _append_audit(run_log, {
+        "event": "run.delivery", "run_id": result.run_id, "delivery": delivery,
+        "deliveries": branches, "delivery_target_configured": bool(target), "claim_id": due.claim_id,
+        "message_ids": {r.branch: r.message_id for r in outcomes if r.message_id},
+        "delivery_errors": {r.branch: r.error for r in outcomes if r.error},
+    })
+    _settle_slot(state_path, due, {
+        "last_run_id": result.run_id, "last_status": result.status,
+        "last_failure_kind": getattr(result, "failure_kind", ""),
+        "last_failure_class": "gateway_unavailable"
+        if result.status == "failed" and gateway_unavailable(result.error) else "",
+        "last_retryable": is_retryable(getattr(result, "failure_kind", ""))
+        if result.status == "failed" else None,
+        "last_deliveries": branches, "last_finished_at": _now().isoformat(timespec="seconds"),
+    })
+    return TickResult(due.key, due.slot.isoformat(timespec="minutes"), result,
+                      delivery, outcomes, audit_error)
+
+
+def _route_output(
+    due: DueJob, result: RunResult, *, path: Path, target: str | None, now: datetime,
+    sender: Callable[..., subprocess.CompletedProcess[str]] | None,
+) -> tuple[RunResult, tuple[DeliveryResult, ...]]:
     response, _ = normalize_terminal_response(result.response)
-    completed_at = _parse_time(result.completed_at) or _now()
+    completed_at = _parse_time(result.completed_at) or now
     deadline = _delivery_deadline(due.job, completed_at) if due.job.deliver_at else None
     # Only local configuration chooses a destination. Model output may mark
     # the final section, never specify an account or recipient.
-    political_delivery = None
+    political = None
     route = due.job.politics_route
     if route and result.status == "success" and due.job.delivery != "local":
         parts = re.split(r"(?m)^\s*\[\[POLITICS\]\]\s*$", response)
         if len(parts) > 1:
-            general = parts[0].strip()
-            politics = parts[1].strip()
-            result = replace(result, response=general)
+            general, politics = parts[0].strip(), parts[1].strip()
             if (len(parts) != 2 or not politics or _requests_silence(response)
                     or _looks_like_leaked_output(response) or _intentional_silence(politics)):
                 general = ""
-                result = replace(result, response="")
-                political_delivery = "suppressed"
+                political = DeliveryResult("suppressed", run_id=result.run_id, job_key=due.key,
+                                           branch="politics")
             else:
-                _queue_deferred_delivery(delivery_queue_path, run_id=result.run_id,
-                                         job_key=due.key, response=politics, branch="politics",
-                                         deliver_at=deadline or completed_at, **route)
-                political_delivery = "deferred"
+                political = _submit_branch(
+                    path, run_id=result.run_id, job_key=due.key, branch="politics", response=politics,
+                    defer_until=deadline or completed_at, now=now, sender=sender, **route,
+                )
             response = general
-    if (deadline is not None and completed_at < deadline and result.status == "success"
-            and response and not _intentional_silence(response)
-            and not _requests_silence(response) and not _looks_like_leaked_output(response)
-            and due.job.delivery != "local"):
-        _queue_deferred_delivery(delivery_queue_path, run_id=result.run_id, job_key=due.key,
-                                 response=response, deliver_at=deadline,
-                                 target=target, channel=channel, account=account)
-        delivery = "deferred"
-    elif result.status == "not_ready" and due.job.notify:
-        reason = result.error.strip() or "未说明原因"
-        signature = hashlib.sha256(f"{due.key}\n{reason}".encode("utf-8")).hexdigest()
-        with _locked_state(state_path) as state:
-            entry = _owned_slot(state, due)
-            already_notified = entry is not None and entry.get("notify_signature") == signature
-        if already_notified:
-            delivery = "notified"
-        else:
-            notify = due.job.notify
-            # Job-agnostic wording: notify can be declared on any job, not
-            # only weekly reports.
-            reminder = f"【PAP 提醒】任务 {due.key} 未就绪：{reason}"
-            sent = _send_message(reminder, run_id=result.run_id, target=notify["target"],
-                                 channel=notify["channel"], account=notify["account"], sender=sender)
-            delivery = "notified" if sent == "sent" else "notify-failed"
-            with _locked_state(state_path) as state:
-                entry = _owned_slot(state, due)
-                if entry is not None and sent == "sent":
-                    entry["notify_signature"] = signature
+            result = replace(result, response=general)
+    disposition = _disposition(result, due.job, response)
+    if disposition:
+        primary = DeliveryResult(disposition, run_id=result.run_id, job_key=due.key, branch="general")
     else:
-        delivery = _deliver(result, due.job, target=target, channel=channel,
-                            account=account, sender=sender)
-    if political_delivery:
-        delivery = (political_delivery if delivery == "silent"
-                    else f"{delivery}+politics-{political_delivery}")
-    _append_audit(run_log, {
-        "event": "run.delivery",
-        "run_id": result.run_id,
-        "delivery": delivery,
-        "delivery_target_configured": bool(target),
-        "claim_id": due.claim_id,
-    })
-    _settle_slot(state_path, due, {"last_run_id": result.run_id, "last_status": result.status,
-                      "last_failure_kind": getattr(result, "failure_kind", ""),
-                      "last_failure_class": "gateway_unavailable"
-                      if result.status == "failed" and gateway_unavailable(result.error) else "",
-                      "last_retryable": is_retryable(getattr(result, "failure_kind", ""))
-                      if result.status == "failed" else None,
-                      "last_delivery": delivery,
-                      "last_finished_at": _now().isoformat(timespec="seconds")})
-    return TickResult(
-        job_key=due.key,
-        slot=due.slot.isoformat(timespec="minutes"),
-        run=result,
-        delivery=delivery,
+        primary = _submit_branch(
+            path, run_id=result.run_id, job_key=due.key, branch="general", response=response,
+            defer_until=deadline if deadline and completed_at < deadline else None,
+            now=now, target=target, channel=due.job.delivery_channel or None,
+            account=due.job.delivery_account or None, sender=sender,
+        )
+    return result, (primary, political) if political else (primary,)
+
+
+def _notify(
+    due: DueJob, result: RunResult, *, state_path: Path, path: Path, now: datetime,
+    sender: Callable[..., subprocess.CompletedProcess[str]] | None,
+) -> DeliveryResult:
+    reason = result.error.strip() or "未说明原因"
+    signature = hashlib.sha256(f"{due.key}\n{reason}".encode("utf-8")).hexdigest()
+    with _locked_state(state_path) as state:
+        entry = _owned_slot(state, due)
+        if entry is None:
+            return DeliveryResult("notify-failed", run_id=result.run_id, job_key=due.key, branch="notify")
+        if entry.get("notify_signature") == signature:
+            return DeliveryResult("notified", run_id=result.run_id, job_key=due.key, branch="notify")
+    reminder = f"【PAP 提醒】任务 {due.key} 未就绪：{reason}"
+    attempt = _submit_branch(
+        path, run_id=result.run_id, job_key=due.key, branch="notify", response=reminder,
+        now=now, sender=sender, **due.job.notify,
     )
+    with _locked_state(state_path) as state:
+        entry = _owned_slot(state, due)
+        if entry is not None:
+            if attempt.status == "sent":
+                entry["notify_signature"] = signature
+            else:
+                entry.update(pending_notify_id=attempt.message_id, pending_notify_signature=signature)
+    if attempt.status == "sent":
+        return replace(attempt, status="notified")
+    if attempt.status == "queue-error":
+        return attempt
+    status = "notify-unknown" if attempt.status in ("unknown", "sending") else "notify-failed"
+    return replace(attempt, status=status)
 
 
 def _settle_tick_error(
@@ -724,7 +852,7 @@ def tick(
     dry_run: bool = False,
     command_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     sender: Callable[..., subprocess.CompletedProcess[str]] | None = None,
-) -> list[TickResult]:
+) -> TickBatch:
     """Run one scheduler tick. A claimed slot is never executed twice."""
     root = Path(root).resolve()
     state_path = Path(state_path or root / DEFAULT_SCHEDULER_STATE)
@@ -733,22 +861,26 @@ def tick(
     target = delivery_target or os.environ.get("PAP_OPENCLAW_DELIVERY_TARGET")
     jobs = due_jobs(root, now=now, state_path=state_path, reserve=not dry_run)
     if dry_run:
-        return [
-            TickResult(job_key=due.key, slot=due.slot.isoformat(timespec="minutes"),
-                       run=None, delivery="dry-run")
-            for due in jobs
-        ]
+        preview = TickBatch()
+        preview.extend(TickResult(due.key, due.slot.isoformat(timespec="minutes"), None, "dry-run")
+                       for due in jobs)
+        return preview
 
-    tick_now = now or _now()
-    _drain_deferred_deliveries(delivery_queue_path, now=tick_now, run_log=run_log,
-                              target=target, sender=sender)
-    results: list[TickResult] = []
+    try:
+        drained = _drain_deferred_deliveries(
+            delivery_queue_path, now=now or _now(), run_log=run_log, target=target, sender=sender,
+            state_path=state_path,
+        )
+    except Exception as exc:
+        # Already-reserved jobs must still get their turn.
+        drained = [_queue_error(exc)]
+    results = TickBatch(deferred=[_record_delivery(state_path, item) for item in drained])
     for due in jobs:
         try:
             results.append(_dispatch_due_job(
                 due, root=root, state_path=state_path, run_log=run_log,
                 delivery_queue_path=delivery_queue_path, target=target,
-                command_runner=command_runner, sender=sender,
+                command_runner=command_runner, sender=sender, now=now,
             ))
         except Exception as exc:
             # One job crashing (misconfiguration that slipped past validate, a

@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from .delivery import delivery_summary, merge_deliveries
 from .spec import AgentSpec
 from .state import append_jsonl, read_jsonl
 from .usage import probe_model_usage, session_failure, session_key, trajectory_tools
@@ -998,5 +999,9 @@ def runs(log_path: Path = DEFAULT_RUN_LOG) -> list[dict[str, Any]]:
         if run_id not in merged:
             merged[run_id] = {}
             order.append(run_id)
-        merged[run_id].update({key: value for key, value in event.items() if key != "event"})
+        record = merged[run_id]
+        if event.get("event") == "run.delivery" and isinstance(event.get("deliveries"), dict):
+            branches = merge_deliveries(record.get("deliveries", {}), event["deliveries"])
+            event = {**event, "deliveries": branches, "delivery": delivery_summary(branches)}
+        record.update({key: value for key, value in event.items() if key != "event"})
     return [merged[run_id] for run_id in order]

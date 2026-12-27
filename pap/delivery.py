@@ -34,10 +34,46 @@ class DeliveryResult:
     error: str = ""
     audit_error: str = ""
 
+    @property
+    def failed(self) -> bool:
+        return bool(self.error or self.audit_error) or self.status in {
+            "failed", "unconfigured", "unknown", "expired", "queue-error",
+            "deferred-retrying", "deferred-expired", "deferred-unknown",
+            "notify-failed", "notify-unknown",
+        }
+
     @classmethod
     def from_entry(cls, entry: Record, status: str, *, error: str = "") -> DeliveryResult:
         return cls(status, entry["message_id"], entry["run_id"], entry["job_key"],
                    entry["branch"], entry["attempts"], error)
+
+
+def merge_deliveries(previous: dict[str, str], updates: dict[str, str]) -> dict[str, str]:
+    """A concurrent drain can finish before the original tick records its plan."""
+    merged = previous.copy()
+    for branch, status in updates.items():
+        old = merged.get(branch, "")
+        if old in {"sent", "deferred-sent", "deferred-expired"}:
+            continue
+        if old.startswith("deferred-") and not status.startswith("deferred-"):
+            continue
+        merged[branch] = status
+    return merged
+
+
+def delivery_summary(statuses: dict[str, str]) -> str:
+    """Backwards-compatible human display. Exit codes use the individual outcomes."""
+    parts = []
+    for branch, status in statuses.items():
+        if branch == "general" and status == "silent" and "politics" in statuses:
+            continue
+        if branch == "general":
+            parts.insert(0, status)
+        elif branch == "politics" and statuses.get("general") not in (None, "silent"):
+            parts.append(f"politics-{status}")
+        else:
+            parts.append(status)
+    return "+".join(parts)
 
 
 def message_id(run_id: str, job_key: str, branch: str) -> str:
@@ -68,7 +104,7 @@ def _validate(data: Record) -> None:
     if not isinstance(receipts, dict):
         raise ValueError("invalid delivery receipts")
     for key, receipt in receipts.items():
-        if not isinstance(receipt, dict) or receipt.get("status") not in ("sent", "expired"):
+        if not isinstance(receipt, dict) or receipt.get("status") not in ("sent", "expired", "superseded"):
             raise ValueError("invalid delivery receipt")
         _time(receipt.get("finished_at"))
         if key != receipt.get("message_id"):
@@ -114,6 +150,12 @@ def _find(data: Record, mid: str) -> Record | None:
     return next((item for item in data["entries"] if item["message_id"] == mid), None)
 
 
+def _begin_attempt(item: Record, now: datetime) -> None:
+    item.update(status="sending", attempts=item["attempts"] + 1,
+                attempt_id=secrets.token_hex(16), claimed_at=now.isoformat())
+    item.pop("retry_after", None)
+
+
 class DeliveryQueue:
     def __init__(self, path: Path):
         self.path = path
@@ -139,26 +181,42 @@ class DeliveryQueue:
 
     def enqueue(self, *, run_id: str, job_key: str, branch: str, response: str,
                 deliver_at: datetime, now: datetime, target: str | None, channel: str | None,
-                account: str | None) -> Record:
+                account: str | None, immediate: bool = False) -> tuple[Record, bool]:
+        """Return the record and whether this caller owns a new immediate send."""
         mid = message_id(run_id, job_key, branch)
         if not all((run_id, job_key, branch, response, deliver_at.tzinfo, now.tzinfo)):
             raise ValueError("incomplete delivery")
         with file_lock(self.path):
             data = self._load()
             if mid in data["receipts"]:
-                return data["receipts"][mid]
+                return data["receipts"][mid], False
+            if branch == "notify":
+                # Another slot can encounter the same readiness problem before
+                # the original transport finishes or an operator reconciles it.
+                for earlier in data["entries"]:
+                    if (earlier["job_key"] == job_key and earlier["branch"] == "notify"
+                            and earlier["response"] == response
+                            and earlier["status"] in ("sending", "unknown")):
+                        return earlier, False
             existing = _find(data, mid)
             if existing:
                 if existing["response"] != response:
                     raise ValueError("different output already queued for branch")
-                return existing
+                if immediate and branch == "notify" and existing["status"] == "pending":
+                    # A fresh readiness check can retry the same reminder.
+                    _begin_attempt(existing, now)
+                    self._save(data)
+                    return existing, True
+                return existing, False
             item = dict(run_id=run_id, job_key=job_key, branch=branch, message_id=mid,
                         response=response, target=target, channel=channel, account=account,
                         deliver_at=deliver_at.isoformat(), created_at=now.isoformat(),
                         status="pending", attempts=0)
+            if immediate:
+                _begin_attempt(item, now)
             data["entries"].append(item)
             self._save(data)
-            return item
+            return item, immediate
 
     def snapshot(self, now: datetime, *, due_only: bool = False) -> list[Record]:
         with file_lock(self.path):
@@ -185,9 +243,7 @@ class DeliveryQueue:
                 return None
             for key in ("channel", "account", "target"):
                 item[key] = item.get(key) or defaults.get(key)
-            item.update(status="sending", attempts=item["attempts"] + 1,
-                        attempt_id=secrets.token_hex(16), claimed_at=now.isoformat())
-            item.pop("retry_after", None)
+            _begin_attempt(item, now)
             self._save(data)
             return item
 
@@ -199,6 +255,15 @@ class DeliveryQueue:
                     or item.get("attempt_id") != attempt["attempt_id"]):
                 raise ValueError("delivery attempt no longer owns the message")
             return self._settle(data, item, outcome, now)
+
+    def supersede_reminder(self, mid: str, now: datetime) -> Record | None:
+        """Retire an obsolete readiness alert, never an in-flight attempt."""
+        with file_lock(self.path):
+            data = self._load()
+            item = _find(data, mid)
+            if not item or item["branch"] != "notify" or item["status"] != "pending":
+                return None
+            return self._settle(data, item, "superseded", now)
 
     def resolve(self, mid: str, outcome: str, now: datetime) -> Record:
         """Record an operator's observation. Never perform network I/O here."""
@@ -212,12 +277,13 @@ class DeliveryQueue:
     def _settle(self, data: Record, item: Record, outcome: str, now: datetime) -> Record:
         item.pop("attempt_id", None)
         item.pop("claimed_at", None)
-        if outcome not in ("sent", "failed", "unconfigured", "not-sent"):
+        if outcome not in ("sent", "failed", "unconfigured", "not-sent", "superseded"):
             item["status"] = "unknown"
-        elif outcome == "sent" or item["attempts"] >= MAX_DELIVERY_ATTEMPTS:
+        elif outcome in ("sent", "superseded") or item["attempts"] >= MAX_DELIVERY_ATTEMPTS:
             data["entries"].remove(item)
             item = {k: item[k] for k in ("message_id", "branch", "job_key", "run_id", "attempts")}
-            item.update(status="sent" if outcome == "sent" else "expired", finished_at=now.isoformat())
+            terminal = outcome if outcome in ("sent", "superseded") else "expired"
+            item.update(status=terminal, finished_at=now.isoformat())
             receipts = data["receipts"]
             if len(receipts) >= RECEIPT_LIMIT:
                 oldest = min(receipts, key=lambda mid: _time(receipts[mid]["finished_at"]))
