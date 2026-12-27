@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 import yaml
 
 try:
-    from . import bronze, db
+    from . import bronze, calendar_events, db
     from .schema import (
         build_record,
         compute_dedup_key,
@@ -42,6 +42,7 @@ try:
     )
     from .security import AnchorVault, SecretScanner
 except ImportError:  # pragma: no cover
+    import calendar_events
     import bronze  # type: ignore[no-redef]
     import db  # type: ignore[no-redef]
     from schema import (  # type: ignore[no-redef]
@@ -563,11 +564,11 @@ def link_orders_to_payments(
 
 def _insert_source_unit(
     layout: db.PDSLayout, conn: sqlite3.Connection, record: dict[str, Any], unit: bronze.Unit,
-    *, legacy_key: str | None = None,
 ) -> bool:
     src = record["source"]
+    legacy_key = None
     if not src.get("native_id"):
-        legacy_key = legacy_key or record["governance"]["dedup_key"]
+        legacy_key = record["governance"]["dedup_key"]
         record["governance"]["dedup_key"] = unit.anonymous_key(src["system"], src["raw_ref"])
     ok, _ = db.insert_record(
         conn, record, tombstones_db=layout.tombstones_db, source_digest=unit.digest, legacy_key=legacy_key,
@@ -922,17 +923,6 @@ def ingest_screen_time(
 # 8. Calendar (.ics) Ingestor (bronze/caldav/*.ics)
 # ---------------------------------------------------------------------------
 
-def _parse_ics_dt(raw: str, tz_name: str) -> str:
-    val = raw.strip().split(":")[-1]
-    if len(val) == 8 and val.isdigit():
-        return f"{val[:4]}-{val[4:6]}-{val[6:8]}T00:00:00+08:00"
-    if val.endswith("Z"):
-        dt = datetime.strptime(val, "%Y%m%dT%H%M%SZ").replace(tzinfo=ZoneInfo("UTC"))
-        return dt.astimezone(ZoneInfo(tz_name)).isoformat(timespec="seconds")
-    dt = datetime.strptime(val[:15], "%Y%m%dT%H%M%S").replace(tzinfo=ZoneInfo(tz_name))
-    return dt.isoformat(timespec="seconds")
-
-
 def ingest_calendar_ics(
     layout: db.PDSLayout,
     conn: sqlite3.Connection,
@@ -941,7 +931,7 @@ def ingest_calendar_ics(
     *,
     tz_name: str = "Asia/Shanghai",
 ) -> dict[str, int]:
-    stats = {"inserted": 0, "duplicates": 0, "quarantined": 0}
+    stats = {"inserted": 0, "updated": 0, "cancelled": 0, "duplicates": 0, "quarantined": 0}
     if not layout.caldav_dir.is_dir():
         return stats
     for ics_path in sorted(layout.caldav_dir.rglob("*.ics")):
@@ -960,50 +950,18 @@ def ingest_calendar_ics(
         except ValueError:
             stats["quarantined"] += 1
             continue
+        method_cancel = bool(re.search(r"^METHOD:CANCEL\s*$", safe_text, re.I | re.M))
         for idx, unit in enumerate(units):
             block = safe_text[sanitized[idx].start:sanitized[idx].end]
-            fields = bronze.event_fields(block)
-            if "DTSTART" not in fields:
-                continue
-            uid = fields.get("UID")
-            legacy_key = None
-            if not uid:
-                # Previous versions synthesized a UID from the event position.
-                legacy_key = compute_dedup_key(
-                    "vdirsyncer_caldav", native_id=bronze.event_native_id(f"{ics_path.stem}_{idx}", fields),
+            try:
+                outcome = calendar_events.ingest_event(
+                    layout, conn, block, unit, _rel_ref(layout, ics_path, f"#{unit.anchor}"), tz_name,
+                    method_cancel=method_cancel,
                 )
-            start_iso = _parse_ics_dt(fields["DTSTART"], tz_name)
-            end_iso = _parse_ics_dt(fields["DTEND"], tz_name) if "DTEND" in fields else None
-            title = fields.get("SUMMARY", "Untitled Event")
-            location = fields.get("LOCATION", "")
-            is_external = "ATTENDEE" in block.upper()
-            rec = build_record(
-                domain="calendar",
-                entity_type="calendar_event",
-                occurred_at=start_iso,
-                ended_at=end_iso,
-                source_system="vdirsyncer_caldav",
-                source_channel="caldav_ics",
-                native_id=bronze.event_native_id(uid, fields) if uid else None,
-                source_raw_ref=_rel_ref(layout, ics_path, f"#{unit.anchor}"),
-                ingestor_version="cal-sync/1.0.0",
-                sensitivity="L2",
-                authority_tier=2,
-                confidence=1.0,
-                redacted_summary=f"日程: {title}" + (f" @ {location}" if location else ""),
-                payload={
-                    "title": title,
-                    "location": location,
-                    "uid": uid,
-                    "is_external_meeting": is_external,
-                },
-                tags=["calendar", "external-meeting" if is_external else "internal-block"],
-                tz_name=tz_name,
-            )
-            if _insert_source_unit(layout, conn, rec, unit, legacy_key=legacy_key):
-                stats["inserted"] += 1
-            else:
-                stats["duplicates"] += 1
+            except (ValueError, KeyError, TypeError, OverflowError):
+                stats["quarantined"] += 1
+                continue
+            stats[outcome] += 1
 
     db.record_sync_success(conn, "caldav_ics", "calendar")
     return stats

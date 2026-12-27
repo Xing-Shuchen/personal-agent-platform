@@ -25,7 +25,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 try:
-    from . import db
+    from . import calendar_events, db
     from .schema import SENSITIVITY_RANK, generate_ulid, parse_iso_datetime
     from .security import (
         AnchorVault,
@@ -35,6 +35,7 @@ try:
         sanitize_external_email_text,
     )
 except ImportError:  # pragma: no cover
+    import calendar_events
     import db  # type: ignore[no-redef]
     from schema import SENSITIVITY_RANK, generate_ulid, parse_iso_datetime  # type: ignore[no-redef]
     from security import (  # type: ignore[no-redef]
@@ -318,30 +319,14 @@ class PDSMCPToolbox:
         profile = self.gateway.check_profile_tool(session_profile, "pds_check_calendar_freebusy")
         start_dt = parse_iso_datetime(start_iso)
         end_dt = parse_iso_datetime(end_iso)
-        start_ms = int(start_dt.timestamp() * 1000)
-        end_ms = int(end_dt.timestamp() * 1000)
-
         conn = self._open_ro_core()
         try:
-            rows = conn.execute(
-                """
-                SELECT record_id, occurred_at, ended_at, payload_json
-                FROM records
-                WHERE status = 'active' AND domain = 'calendar'
-                  AND occurred_at_utc_ms <= ?
-                ORDER BY occurred_at_utc_ms ASC
-                """,
-                (end_ms,),
-            ).fetchall()
+            rows = calendar_events.occurrences(conn, start_dt, end_dt, busy_only=True)
         finally:
             conn.close()
 
         busy_blocks: list[dict[str, Any]] = []
         for r in rows:
-            ev_start = parse_iso_datetime(r["occurred_at"])
-            ev_end = parse_iso_datetime(r["ended_at"]) if r["ended_at"] else ev_start
-            if int(ev_end.timestamp() * 1000) < start_ms:
-                continue
             p = json.loads(r["payload_json"] or "{}")
             if profile["calendar_mode"] == "freebusy_only":
                 busy_blocks.append({

@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -525,20 +526,25 @@ def insert_record(
 
 def upsert_projection(
     conn: sqlite3.Connection, record: dict[str, Any], *, tombstones_db: Path,
+    source_digest: str | None = None, legacy_key: str | None = None,
 ) -> str:
     """Refresh a rebuildable fact in place, preserving citations and user withdrawals."""
-    if record["entity_type"] != "daily_health_summary":
+    if record["entity_type"] not in {"daily_health_summary", "calendar_event"}:
         raise ValueError("only rebuildable projections can be updated in place")
     validate_record(record)
     source = record["source"]
     gov = record["governance"]
     ts = record["timestamps"]
-    with conn:
+    with nullcontext() if conn.in_transaction else conn:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
-        old = conn.execute("SELECT * FROM records WHERE dedup_key=?", (gov["dedup_key"],)).fetchone()
+        old = conn.execute(
+            "SELECT r.*,u.digest FROM records r LEFT JOIN bronze_units u USING(record_id) WHERE dedup_key=?",
+            (gov["dedup_key"],),
+        ).fetchone()
         if old is None:
-            inserted, _ = insert_record(conn, record, tombstones_db=tombstones_db, commit=False)
+            inserted, _ = insert_record(conn, record, tombstones_db=tombstones_db, commit=False,
+                                        source_digest=source_digest, legacy_key=legacy_key)
             return "inserted" if inserted else "duplicates"
         if (old["entity_type"] != record["entity_type"] or old["source_system"] != source["system"]
                 or old["status"] not in {"active", "superseded"}):
@@ -552,13 +558,18 @@ def upsert_projection(
             "tags_json": json.dumps(record["tags"], ensure_ascii=False),
             "payload_json": json.dumps(record["payload"], ensure_ascii=False),
         }
-        if all(old[key] == value for key, value in fields.items()):
+        if old["digest"] == source_digest and all(old[key] == value for key, value in fields.items()):
             return "duplicates"
         assignments = ", ".join(f"{key}=:{key}" for key in fields)
         conn.execute(
             f"UPDATE records SET {assignments}, ingested_at=:ingested_at WHERE record_id=:record_id",
             {**fields, "ingested_at": ts["ingested_at"], "record_id": old["record_id"]},
         )
+        if source_digest:
+            conn.execute(
+                "INSERT INTO bronze_units(record_id,digest) VALUES (?,?) "
+                "ON CONFLICT(record_id) DO UPDATE SET digest=excluded.digest", (old["record_id"], source_digest),
+            )
         return "updated"
 
 

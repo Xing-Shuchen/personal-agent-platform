@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import yaml
 
 try:
-    from . import db
+    from . import calendar_events, db
     from .schema import parse_iso_datetime
     from .security import (
         AnchorVault,
@@ -28,6 +28,7 @@ try:
         estimate_tokens,
     )
 except ImportError:  # pragma: no cover
+    import calendar_events
     import db  # type: ignore[no-redef]
     from schema import parse_iso_datetime  # type: ignore[no-redef]
     from security import (  # type: ignore[no-redef]
@@ -225,15 +226,8 @@ def detect_health_screen_anomaly(
     late_night_total_s = sum(int(r["late_night_s"] or 0) for r in screen_rows)
 
     # Scan target_date calendar for rigid vs flexible blocks
-    cal_rows = conn.execute(
-        """
-        SELECT record_id, occurred_at, ended_at, payload_json
-        FROM records
-        WHERE status = 'active' AND domain = 'calendar' AND logical_date = ?
-        ORDER BY occurred_at ASC
-        """,
-        (latest["logical_date"],),
-    ).fetchall()
+    day_start = parse_iso_datetime(latest["logical_date"])
+    cal_rows = calendar_events.occurrences(conn, day_start, day_start + timedelta(days=1), busy_only=True)
     rigid_blocks, flexible_blocks = [], []
     for c in cal_rows:
         p = json.loads(c["payload_json"] or "{}")
@@ -532,20 +526,13 @@ def compile_panorama_snapshot(
 
     # Section 7: Upcoming Calendar, Open Fleeting Thoughts & Tier-5 Pending
     lines.append("## 7. 未来关键日程、最近闪念碎片与待确认观察")
-    today_str = now_dt.date().isoformat()
-    next_7d = (now_dt.date() + timedelta(days=7)).isoformat()
-    cal_rows = conn.execute(
-        """
-        SELECT record_id, logical_date, authority_tier, redacted_summary
-        FROM records
-        WHERE status = 'active' AND domain = 'calendar' AND logical_date BETWEEN ? AND ?
-        ORDER BY occurred_at ASC
-        LIMIT 10
-        """,
-        (today_str, next_7d),
-    ).fetchall()
+    today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    cal_rows = calendar_events.occurrences(conn, today, today + timedelta(days=8))[:10]
     for r in cal_rows:
-        lines.append(f"- {r['redacted_summary']} [ref: {r['record_id']} | {r['logical_date']} | Tier{r['authority_tier']}]")
+        # The visible time belongs to the occurrence. The citation must still
+        # resolve to the stored master (or the individual exception).
+        lines.append(f"- {r['occurred_at'][:16]} {r['redacted_summary']} "
+                     f"[ref: {r['record_id']} | {r['logical_date']} | Tier{r['authority_tier']}]")
     for r in _fetch("goal_thought", limit=6, entity_type="fleeting_thought"):
         lines.append(f"- {r['redacted_summary']} [ref: {r['record_id']} | {r['logical_date']} | Tier{r['authority_tier']}]")
 

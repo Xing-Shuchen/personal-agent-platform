@@ -9,7 +9,10 @@ description = "Personal Agent Platform: declarative agents, scheduling, run audi
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-dependencies = ["PyYAML>=6.0", "sentence-transformers>=5.0,<6", "jsonschema>=4.10,<5", "Pillow>=10,<12"]
+dependencies = [
+    "PyYAML>=6.0", "sentence-transformers>=5.0,<6", "jsonschema>=4.10,<5", "Pillow>=10,<12",
+    "icalendar>=6.1,<7", "python-dateutil>=2.9,<3",
+]
 
 [project.optional-dependencies]
 # `make test` collects tests that import bookscan (cv2/lxml) and the librarian

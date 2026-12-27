@@ -277,3 +277,121 @@ def test_step_lineage_rebases_every_contributing_row_after_sleep_purge(store):
     assert payload["steps"] == 60
     assert ingestors.ingest_health_jsonl(*store)["updated"] == 0
     assert _daily(conn)[0]["record_id"] == row["record_id"]
+
+
+def _event(uid, fields):
+    return f"BEGIN:VEVENT\nUID:{uid}\n{fields}\nEND:VEVENT\n"
+
+
+def _calendar(store, events, relative="events.ics", method="PUBLISH"):
+    path = store[0].caldav_dir / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:{method}\n{events}END:VCALENDAR\n")
+    return ingestors.ingest_calendar_ics(*store)
+
+
+def _busy(store, start, end, profile="Profile_A"):
+    tools = import_module(f"{runtime}.mcp_tools").PDSMCPToolbox(store[0])
+    return tools.pds_check_calendar_freebusy(start, end, session_profile=profile)["busy_blocks"]
+
+
+def test_calendar_revisions_cancel_and_restore_with_stable_identity_and_current_source(store):
+    layout, conn, _ = store
+    def revision(hour, seq, stamp):
+        return _event("meeting", f"DTSTART:20261215T{hour:02}0000\nDTEND:20261215T{hour+1:02}0000\n"
+                      f"SUMMARY:Meeting {hour}\nSEQUENCE:{seq}\nDTSTAMP:20261201T{stamp:02}0000Z")
+
+    assert _calendar(store, revision(9, 1, 8))["inserted"] == 1
+    rid = conn.execute("SELECT record_id FROM records").fetchone()[0]
+    assert _calendar(store, revision(14, 2, 8))["updated"] == 1
+    assert _calendar(store, revision(16, 2, 9))["updated"] == 1
+    assert _calendar(store, revision(12, 1, 10))["updated"] == 0
+    assert _calendar(store, revision(14, 2, 8))["updated"] == 0
+    start, end = "2026-12-15T00:00:00+08:00", "2026-12-16T00:00:00+08:00"
+    current, = _busy(store, start, end)
+    assert current["record_id"] == rid and current["start"][11:16] == "16:00"
+    _calendar(store, _event("meeting", "SEQUENCE:3\nSTATUS:CANCELLED"))
+    assert _busy(store, start, end) == []
+    _calendar(store, revision(9, 1, 9))
+    assert _busy(store, start, end) == []
+    _calendar(store, revision(11, 4, 10))
+    assert _busy(store, start, end)[0]["record_id"] == rid
+    assert _calendar(store, revision(11, 4, 10))["updated"] == 0
+    lifecycle.forget_records(layout, conn, record_id=rid, purge_bronze=True)
+    assert "BEGIN:VEVENT" not in (layout.caldav_dir / "events.ics").read_text()
+    _calendar(store, revision(13, 5, 11))
+    assert _busy(store, start, end) == []
+
+
+def test_calendar_earlier_cancellation_is_remembered_and_uid_is_scoped_by_calendar(store):
+    cancellation = _event("shared", "SEQUENCE:4")
+    event = _event("shared", "DTSTART:20261215T140000\nDTEND:20261215T153000\nSEQUENCE:3")
+    _calendar(store, cancellation, "work/meeting.ics", method="CANCEL")
+    _calendar(store, event, "work/meeting.ics")
+    assert not _busy(store, "2026-12-15T14:00", "2026-12-15T15:30")
+    _calendar(store, event, "home/meeting.ics")
+    assert len(_busy(store, "2026-12-15T14:00", "2026-12-15T15:30")) == 1
+    _calendar(store, event.replace("SEQUENCE:3", "SEQUENCE:5"), "work/meeting.ics")
+    assert len(_busy(store, "2026-12-15T14:00", "2026-12-15T15:30")) == 2
+
+
+def test_calendar_weekly_dst_and_single_instance_override_in_both_busy_views(store):
+    series = _event("standup", "DTSTART;TZID=America/New_York:20260301T090000\n"
+                    "DTEND;TZID=America/New_York:20260301T100000\nRRULE:FREQ=WEEKLY;COUNT=5\n"
+                    "EXDATE;TZID=America/New_York:20260329T090000\nSUMMARY:Recurring")
+    override = _event("standup", "RECURRENCE-ID;TZID=America/New_York:20260315T090000\n"
+                      "DTSTART;TZID=America/New_York:20260316T100000\nDURATION:PT45M\nSUMMARY:Moved")
+    cancel = _event("standup", "RECURRENCE-ID;TZID=America/New_York:20260322T090000\nSTATUS:CANCELLED")
+    _calendar(store, series + override + cancel)
+    start, end = "2026-03-01T00:00:00Z", "2026-04-15T00:00:00Z"
+    busy = _busy(store, start, end)
+    assert [(b["title"], b["start"][:16]) for b in busy] == [
+        ("Recurring", "2026-03-01T22:00"), ("Recurring", "2026-03-08T21:00"), ("Moved", "2026-03-16T22:00")]
+    assert busy[-1]["end"][:16] == "2026-03-16T22:45"
+    private = _busy(store, start, end, "Profile_D")
+    assert len(private) == 3 and all(set(b) == {"status", "start", "end"} for b in private)
+    assert _busy(store, "2026-03-08T14:00:00Z", "2026-03-08T15:00:00Z") == []
+    assert _busy(store, "2026-03-08T12:00:00Z", "2026-03-08T13:00:00Z") == []
+    assert _calendar(store, series + override + cancel)["updated"] == 0
+
+
+def test_calendar_all_day_rdate_timezone_and_an_invalid_neighbor(store):
+    invalid = _event("bad", "DTSTART;TZID=No/Such_Zone:20261212T110000")
+    days = _event("days", "DTSTART;VALUE=DATE:20261215\nRDATE;VALUE=DATE:20261217\nSUMMARY:All day")
+    result = _calendar(store, invalid + days)
+    assert result["quarantined"] == 1
+    assert _busy(store, "2026-12-16T00:00", "2026-12-17T00:00") == []
+    days = _busy(store, "2026-12-15T00:00", "2026-12-18T00:00")
+    assert [row["end"] for row in days] == ["2026-12-16T00:00:00+08:00", "2026-12-18T00:00:00+08:00"]
+
+
+def test_recurring_snapshot_shows_instance_date_but_cites_the_stored_master(store):
+    from datetime import datetime
+
+    layout, conn, _ = store
+    series = _event("weekly", "DTSTART:20261204T090000\nDURATION:PT30M\nRRULE:FREQ=WEEKLY;COUNT=6\nSUMMARY:Standup")
+    _calendar(store, series)
+    snapshot = import_module(f"{runtime}.snapshot")
+    snapshot.compile_panorama_snapshot(layout, conn, now=datetime.fromisoformat("2026-12-16T12:00:00+08:00"))
+    markdown = layout.snapshot_md.read_text()
+    assert "2026-12-18" in markdown and "Standup" in markdown
+    checked = lifecycle.verify_citations(conn, markdown)
+    assert checked["verified_count"] == 1 and checked["all_valid"]
+
+
+def test_adopt_pre_upgrade_calendar_without_duplicate_or_unhiding(store):
+    layout, conn, _ = store
+    schema = import_module(f"{runtime}.schema")
+    record = schema.build_record(
+        domain="calendar", entity_type="calendar_event", occurred_at="2026-01-01T09:00:00+08:00",
+        source_system="vdirsyncer_caldav", source_channel="caldav_ics", native_id="old",
+        source_raw_ref="bronze/caldav/events.ics#vevent=0", sensitivity="L2", authority_tier=2,
+        redacted_summary="Old", payload={"uid": "old", "title": "Old"})
+    db.insert_record(conn, record)
+    event = _event("old", "DTSTART:20260101T110000\nDURATION:PT45M\nSUMMARY:Changed\nSEQUENCE:2")
+    assert _calendar(store, event)["updated"] == 1
+    row, = conn.execute("SELECT record_id,occurred_at FROM records").fetchall()
+    assert row["record_id"] == record["record_id"] and row["occurred_at"][11:16] == "11:00"
+    lifecycle.forget_records(layout, conn, record_id=record["record_id"])
+    assert _calendar(store, event.replace("SEQUENCE:2", "SEQUENCE:3"))["updated"] == 0
+    assert not _busy(store, "2026-01-01T00:00", "2026-01-02T00:00")

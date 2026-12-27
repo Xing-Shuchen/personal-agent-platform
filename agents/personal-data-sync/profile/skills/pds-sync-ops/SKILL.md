@@ -33,3 +33,10 @@ description: PDS 同步运维、历史回填（Backfill）、记录擦除（Forg
 同步按账号和文件夹分别记录进度。邮件和账单附件都完整写入后才确认 UID。遇到空响应或写入错误，查看 `failed_uid` 和该文件夹的 `error`。下一轮搜索从缺口前继续，其他文件夹可以独立完成。
 
 旧版游标第一次升级时会在 `initial_lookback_days` 配置的范围内分批回查，保留旧原件。需要覆盖更早的缺口时，在首次升级前扩大相应账号的回查天数。账号名应保持稳定且唯一。邮箱目录标识、UIDVALIDITY 和 UID 共同标识一份邮件原件，账单还区分附件序号。
+
+
+## 日历和步数更新
+
+CalDAV 每个日历集合使用独立目录。同步按目录、UID 和 RECURRENCE-ID 识别事件，以 SEQUENCE 和 LAST-MODIFIED 或 DTSTAMP 决定新旧。更正和取消请保留相同身份并递增 SEQUENCE。忙闲工具和快照按查询窗口展开周期，快照显示实例时间，引用指向实际入库的主记录或例外记录。无效时间和规则计入 `quarantined`。
+
+步数在同一 15 分钟内按设备优先级选取一项，补录后重算每日总数。通过 `pds_get_record_lineage` 的 `source_refs` 可查到所有参与汇总的时间桶。
