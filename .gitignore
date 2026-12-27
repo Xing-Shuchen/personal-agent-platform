@@ -22,10 +22,10 @@ __pycache__/
 #
 # Every agent's runtime directory lives under var/ and holds real material:
 # prepared ContextPacks, model inputs and event payloads. Listing agents one by
-# one had already missed personal-historian, so ignore the whole tree and keep
-# var/.gitkeep tracked instead.
-/var/*
-!/var/.gitkeep
+# one had already missed personal-historian. Ignore the root entry itself so
+# deployments can also keep state on another volume through a local symlink.
+/var
+/agents/wechat-archivist/state/
 agents/*/profile/var/
 
 # Local secrets / editor
