@@ -882,7 +882,7 @@ payload:
 1. **记录级与领域级精准擦除（Tombstone & Cascade Purge）**：
    - 提供本地 CLI 命令 `pds-cli forget --record-id <id> [--purge-bronze]` 或 `pds-cli forget --domain location --before 2026-01-01`。
    - **软撤销（默认）**：将 Silver 层 `governance.status` 置为 `"tombstoned"`，立即从 `gold/pds_search.sqlite`（FTS5 与向量表）物理删除索引行，并触发 `PANORAMA_SNAPSHOT.md` 增量重编译（耗时 < 3 秒），此后任何 Agent 会话均不再可见。
-   - **硬销毁（`--purge-bronze`）**：除清理 Silver/Gold 外，定位 `source.raw_ref` 彻底删除 Bronze 原始文件（或重写剥离 JSONL 对应行），执行 SQLite `VACUUM` 覆写空闲页，并写入 `bronze/.tombstones.db`（仅保留 `dedup_key` 哈希黑名单），防止下次同步时从 IMAP/外部源把已销毁记录再次拉回。
+   - **硬销毁（`--purge-bronze`）** 先核验同批记录的来源和内容。JSONL、CSV、ICS 按原件分组，每份文件一次性移除指定条目，保留其余字节并同步更新 Silver 与 Gold 的引用。CSV 行号按逻辑记录计数，ICS 使用事件序号。只有经核验且由单条记录独占的 Maildir 邮件才整件删除。旧记录需要可独立核对的来源身份。来源改变、共享关系不明确或无法拆分时停止清除并报错。清理 Silver/Gold 后执行 SQLite `VACUUM`，在 `bronze/.tombstones.db` 保存去重键以阻止再次导入。
 2. **零厂商锁定的全量可携带导出（Zero Vendor Lock-in）**：
    - 本系统核心资产全部基于人类可读与工业标准开放格式：账本是纯文本 **Beancount**，核心档案是纯文本 **YAML**，笔记是 **Markdown**，邮件是标准 **Maildir**，日历是 **iCalendar (`.ics`)**，结构化库是单文件 **SQLite**。
    - 执行 `pds-cli export --bundle ~/pds_portable_YYYYMMDD.tar.zst --encrypt-age <pubkey>` 即可在 1 分钟内打包全量数字人生档案，即使未来彻底停用本系统或更换任意新一代 AI 框架，全部历史数据依然 100% 原生可用。

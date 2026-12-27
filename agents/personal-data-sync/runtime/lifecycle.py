@@ -10,16 +10,18 @@ import shutil
 import sqlite3
 import subprocess
 import tarfile
-from datetime import datetime
+from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 try:
-    from . import db, snapshot
+    from . import bronze, db, snapshot
     from .schema import build_record
     from .security import AnchorVault
 except ImportError:  # pragma: no cover
+    import bronze  # type: ignore[no-redef]
     import db  # type: ignore[no-redef]
     import snapshot  # type: ignore[no-redef]
     from schema import build_record  # type: ignore[no-redef]
@@ -44,6 +46,8 @@ def forget_records(
     """Soft-tombstone or hard-purge records across Bronze, Silver, and Gold (§6.8.1)."""
     if not record_id and not domain:
         raise ValueError("Must specify either record_id or domain")
+    if conn.in_transaction:
+        raise ValueError("Finish pending writes before forgetting records")
 
     where = ["status != 'tombstoned'"]
     params: list[Any] = []
@@ -57,53 +61,81 @@ def forget_records(
         where.append("logical_date < ?")
         params.append(before)
 
-    rows = conn.execute(
-        f"SELECT record_id, dedup_key, source_raw_ref FROM records WHERE {' AND '.join(where)}",
-        params,
-    ).fetchall()
-    if not rows:
-        return {"matched": 0, "tombstoned": 0, "bronze_purged": 0}
+    # Hold the write lock from selection through compaction. A concurrent purge
+    # must see the survivors' new anchors before it can plan its own edits.
+    has_search = layout.search_db.is_file()
+    with ExitStack() as attached:
+        if has_search:
+            conn.execute("ATTACH DATABASE ? AS gold", (str(layout.search_db),))
+            attached.callback(conn.execute, "DETACH DATABASE gold")
+        if purge_bronze:
+            conn.execute("ATTACH DATABASE ? AS bronze_guard", (str(layout.tombstones_db),))
+            attached.callback(conn.execute, "DETACH DATABASE bronze_guard")
 
-    ids = [r["record_id"] for r in rows]
-    placeholders = ",".join("?" for _ in ids)
-    conn.execute(f"UPDATE records SET status = 'tombstoned' WHERE record_id IN ({placeholders})", ids)
-    conn.commit()
+        with conn, ExitStack() as undo:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT record_id, dedup_key, source_raw_ref FROM records WHERE " + " AND ".join(where),
+                params,
+            ).fetchall()
+            if not rows:
+                return {"matched": 0, "tombstoned": 0, "bronze_purged": 0}
 
-    # Physically delete from Gold search index
-    if layout.search_db.is_file():
-        sconn = db.connect_search(layout.search_db)
-        try:
-            sconn.execute(f"DELETE FROM records_fts WHERE record_id IN ({placeholders})", ids)
-            sconn.execute(f"DELETE FROM records_vec WHERE record_id IN ({placeholders})", ids)
-            sconn.commit()
-        finally:
-            sconn.close()
+            targets = {r["record_id"]: r["source_raw_ref"] for r in rows}
+            # Domain purges and rebases can each exceed SQLite's variable limit.
+            ids = json.dumps(list(targets))
+            selected = "SELECT value FROM json_each(:ids)"
+            edits = bronze.plan_purge(layout.root, conn, targets) if purge_bronze else []
+            moved = {rid: move for edit in edits for rid, move in edit.moved.items()}
+            upgraded = {rid: key for edit in edits for rid, key in edit.legacy_keys.items()}
+            if moved:
+                conn.executemany(
+                    "UPDATE records SET source_raw_ref = ?, dedup_key = COALESCE(?, dedup_key) WHERE record_id = ?",
+                    [(move.ref, upgraded.get(rid), rid) for rid, move in moved.items()],
+                )
+                conn.executemany(
+                    "INSERT OR IGNORE INTO bronze_units (record_id, digest) VALUES (?, ?)",
+                    [(rid, move.digest) for rid, move in moved.items() if move.digest],
+                )
+
+            if has_search:
+                changed = json.dumps(list(moved))
+                for table in ("records_fts", "records_vec"):
+                    conn.execute(f"DELETE FROM gold.{table} WHERE record_id IN ({selected})", {"ids": ids})
+                    if moved:
+                        conn.execute(
+                            f"UPDATE gold.{table} SET raw_ref = (SELECT r.source_raw_ref FROM records r "
+                            f"WHERE r.record_id = {table}.record_id) WHERE record_id IN ({selected})",
+                            {"ids": changed},
+                        )
+
+            if purge_bronze:
+                now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                conn.executemany(
+                    "INSERT OR IGNORE INTO bronze_guard.tombstones (dedup_key, purged_at, reason) "
+                    "VALUES (?, ?, 'user_forget')",
+                    [(upgraded.get(r["record_id"], r["dedup_key"]), now) for r in rows],
+                )
+                conn.execute(
+                    f"DELETE FROM record_links WHERE primary_record_id IN ({selected}) "
+                    f"OR linked_record_id IN ({selected})", {"ids": ids},
+                )
+                conn.execute(f"DELETE FROM records WHERE record_id IN ({selected})", {"ids": ids})
+                for edit in edits:
+                    bronze.replace_source(edit.path, edit.before, edit.after)
+                    undo.callback(bronze.replace_source, edit.path, edit.after, edit.before)
+            else:
+                conn.execute(
+                    f"UPDATE records SET status='tombstoned' WHERE record_id IN ({selected})", {"ids": ids},
+                )
+
+            # Keep file undo actions armed until all three databases commit.
+            conn.commit()
+            undo.pop_all()
 
     bronze_purged = 0
     if purge_bronze:
-        # Record dedup_key hashes in bronze/.tombstones.db to block re-ingestion
-        for r in rows:
-            db.add_tombstone_dedup_key(layout.tombstones_db, r["dedup_key"])
-            rel_path_str, _, anchor = str(r["source_raw_ref"]).partition("#")
-            bpath = (layout.root / rel_path_str).resolve()
-            if not bpath.is_file() or not str(bpath).startswith(str(layout.bronze_dir.resolve())):
-                continue
-            m = re.match(r"L(\d+)$", anchor)
-            if m and bpath.suffix.lower() in (".jsonl", ".csv"):
-                line_idx = int(m.group(1)) - 1
-                lines = bpath.read_text(encoding="utf-8", errors="replace").splitlines()
-                if 0 <= line_idx < len(lines):
-                    lines[line_idx] = ""
-                    bpath.write_text("\n".join(ln for ln in lines if ln) + "\n", encoding="utf-8")
-                    bronze_purged += 1
-            else:
-                bpath.unlink(missing_ok=True)
-                bronze_purged += 1
-
-        # Permanently delete tombstoned rows and VACUUM free pages
-        conn.execute(f"DELETE FROM record_links WHERE primary_record_id IN ({placeholders}) OR linked_record_id IN ({placeholders})", ids + ids)
-        conn.execute(f"DELETE FROM records WHERE record_id IN ({placeholders})", ids)
-        conn.commit()
+        bronze_purged = sum(ref.startswith("bronze/") for ref in targets.values())
         conn.execute("VACUUM")
 
     # Recompile PANORAMA_SNAPSHOT.md immediately

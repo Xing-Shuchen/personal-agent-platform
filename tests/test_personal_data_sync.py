@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -619,6 +620,369 @@ def test_mcp_tools_profiles_anti_injection_and_circuit_breaker(tmp_path: Path):
 # ---------------------------------------------------------------------------
 # 6. Lifecycle: Forget/Purge, Observation Promotion, Export, Citation Verify & CLI
 # ---------------------------------------------------------------------------
+
+@pytest.fixture
+def purge_store(tmp_path):
+    layout, conn = rt.db.initialize(tmp_path)
+    try:
+        yield layout, conn, rt.security.SecretScanner(layout.secret_patterns_toml)
+    finally:
+        conn.close()
+
+
+def _thoughts_for_purge(store, *, native_ids=True):
+    layout, conn, scanner = store
+    path = layout.thoughts_dir / "items.jsonl"
+    items = [
+        {"occurred_at": f"2026-01-0{i}T12:00:00+08:00", "text": name}
+        for i, name in enumerate(("first", "second", "keep"), 1)
+    ]
+    if native_ids:
+        for item in items:
+            item["native_id"] = item["text"]
+    path.write_bytes(b"".join(json.dumps(item).encode() + b"\r\n" for item in items))
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 3
+    assert rt.db.rebuild_search_index(conn, layout.search_db) == 3
+    ids = [r[0] for r in conn.execute("SELECT record_id FROM records ORDER BY logical_date")]
+    return path, ids
+
+
+def _assert_remaining_source(layout, conn, record_id, expected):
+    assert [tuple(r) for r in conn.execute("SELECT record_id,source_raw_ref FROM records")] == [
+        (record_id, expected)
+    ]
+    search = rt.db.connect_search(layout.search_db, read_only=True)
+    try:
+        for table in ("records_fts", "records_vec"):
+            assert [tuple(r) for r in search.execute(f"SELECT record_id,raw_ref FROM {table}")] == [
+                (record_id, expected)
+            ]
+    finally:
+        search.close()
+
+
+@pytest.mark.parametrize("native_ids", [True, False])
+@pytest.mark.parametrize("batch", [True, False])
+def test_purge_compacts_jsonl_without_losing_or_duplicating_survivors(purge_store, native_ids, batch):
+    layout, conn, scanner = purge_store
+    path, ids = _thoughts_for_purge(purge_store, native_ids=native_ids)
+    keep = path.read_bytes().splitlines(keepends=True)[-1]
+    if batch:
+        result = rt.lifecycle.forget_records(
+            layout, conn, domain="goal_thought", before="2026-01-03", purge_bronze=True
+        )
+        assert result["bronze_purged"] == 2
+    else:
+        for rid in ids[:2]:
+            result = rt.lifecycle.forget_records(layout, conn, record_id=rid, purge_bronze=True)
+            assert result["bronze_purged"] == 1
+    assert path.read_bytes() == keep
+    _assert_remaining_source(layout, conn, ids[2], "bronze/thoughts/items.jsonl#L1")
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 0
+    assert rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)["matched"] == 0
+    assert path.read_bytes() == keep
+
+
+@pytest.mark.parametrize("remove_index", [0, 1])
+def test_new_anonymous_thought_can_reuse_a_compacted_line_in_the_same_minute(purge_store, remove_index):
+    layout, conn, scanner = purge_store
+    path = layout.thoughts_dir / "items.jsonl"
+
+    def thought(text):
+        return json.dumps({"occurred_at": "2026-01-01T12:00:00+08:00", "text": text}) + "\n"
+
+    original = [thought("first"), thought("second")]
+    path.write_text("".join(original))
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 2
+    ids = [r[0] for r in conn.execute("SELECT record_id FROM records ORDER BY source_raw_ref")]
+    rt.lifecycle.forget_records(layout, conn, record_id=ids[remove_index], purge_bronze=True)
+    survivor = original[1 - remove_index]
+    assert path.read_text() == survivor
+    with path.open("a") as out:
+        out.write(thought("later"))
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 1
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 0
+    # Replay the actual erased record at its original location.
+    path.write_text("".join(original))
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 0
+    assert conn.execute("SELECT count(*) FROM records").fetchone()[0] == 2
+
+
+def test_csv_purge_uses_logical_records_and_preserves_original_bytes(purge_store):
+    layout, conn, scanner = purge_store
+    path = layout.inbox_drop_dir / "finance" / "bank.csv"
+    path.parent.mkdir(exist_ok=True)
+    header = b"\xef\xbb\xbfsystem,occurred_at,amount,description,native_id\r\n"
+    first = b'bank,2026-01-01T15:00:00+08:00,1,"message,\r\ncontinued",first\r\n'
+    second = b'bank,2026-01-02T15:00:00+08:00,2,"another",second\r\n'
+    keep = b'bank,2026-01-03T15:00:00+08:00,3,"stay, unchanged",keep'
+    path.write_bytes(header + first + b"\r\n" + second + keep)
+    assert rt.ingestors.ingest_finance_csv(layout, conn, scanner)["inserted"] == 3
+    rt.db.rebuild_search_index(conn, layout.search_db)
+    ids = dict(conn.execute("SELECT source_native_id,record_id FROM records"))
+    rt.lifecycle.forget_records(layout, conn, record_id=ids["second"], purge_bronze=True)
+    assert path.read_bytes() == header + first + b"\r\n" + keep
+    rt.lifecycle.forget_records(layout, conn, record_id=ids["first"], purge_bronze=True)
+    assert path.read_bytes() == header + b"\r\n" + keep
+    _assert_remaining_source(layout, conn, ids["keep"], "bronze/inbox_drop/finance/bank.csv#L2")
+    assert rt.ingestors.ingest_finance_csv(layout, conn, scanner)["inserted"] == 0
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_purge_of_one_recurrence_keeps_calendar_and_other_event(purge_store, legacy):
+    layout, conn, scanner = purge_store
+    path = layout.caldav_dir / "all.ics"
+    header = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Example\r\nEND:VTIMEZONE\r\n"
+    event = (
+        b"BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:20261215T090000\r\n"
+        b"DTSTART:20261215T090000\r\nSUMMARY:Remove\r\n"
+        b"BEGIN:VALARM\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+    )
+    keep = (
+        b"BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:20261216T090000\r\n"
+        b"DTSTART:20261216T090000\r\nSUMMARY:Keep\r\n this folded line\r\nEND:VEVENT\r\n"
+    )
+    footer = b"END:VCALENDAR\r\n"
+    path.write_bytes(header + event + keep + footer)
+    assert rt.ingestors.ingest_calendar_ics(layout, conn, scanner)["inserted"] == 2
+    if legacy:
+        conn.execute("DELETE FROM bronze_units")
+        conn.commit()
+    rt.db.rebuild_search_index(conn, layout.search_db)
+    ids = dict(conn.execute("SELECT source_native_id,record_id FROM records"))
+    result = rt.lifecycle.forget_records(
+        layout, conn, record_id=ids["series_20261215T090000"], purge_bronze=True
+    )
+    assert result["bronze_purged"] == 1
+    assert path.read_bytes() == header + keep + footer
+    _assert_remaining_source(layout, conn, ids["series_20261216T090000"], "bronze/caldav/all.ics#vevent=0")
+    assert rt.ingestors.ingest_calendar_ics(layout, conn, scanner)["inserted"] == 0
+    rt.lifecycle.forget_records(layout, conn, record_id=ids["series_20261216T090000"], purge_bronze=True)
+    assert path.read_bytes() == header + footer
+
+
+def test_calendar_event_without_uid_keeps_identity_after_a_neighbor_is_purged(purge_store):
+    layout, conn, scanner = purge_store
+    path = layout.caldav_dir / "mixed.ics"
+    header, footer = b"BEGIN:VCALENDAR\nVERSION:2.0\n", b"END:VCALENDAR\n"
+    first = b"BEGIN:VEVENT\nUID:first\nDTSTART:20261215T090000\nEND:VEVENT\n"
+    second = b"BEGIN:VEVENT\nDTSTART:20261215T100000\nSUMMARY:Other\nEND:VEVENT\n"
+    path.write_bytes(header + first + second + footer)
+    assert rt.ingestors.ingest_calendar_ics(layout, conn, scanner)["inserted"] == 2
+    ids = [r[0] for r in conn.execute("SELECT record_id FROM records ORDER BY source_raw_ref")]
+    rt.db.rebuild_search_index(conn, layout.search_db)
+    rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
+    assert path.read_bytes() == header + second + footer
+    assert rt.ingestors.ingest_calendar_ics(layout, conn, scanner)["inserted"] == 0
+    _assert_remaining_source(layout, conn, ids[1], "bronze/caldav/mixed.ics#vevent=0")
+    rt.lifecycle.forget_records(layout, conn, record_id=ids[1], purge_bronze=True)
+    assert path.read_bytes() == header + footer
+    path.write_bytes(header + second + footer)
+    assert rt.ingestors.ingest_calendar_ics(layout, conn, scanner)["inserted"] == 0
+
+
+def test_purge_rejects_changed_source_before_mutating_any_layer(purge_store):
+    layout, conn, _ = purge_store
+    path, ids = _thoughts_for_purge(purge_store)
+    # External edits must invalidate a stale anchor, even with the same native ID.
+    changed = path.read_bytes().replace(b'"text": "second"', b'"text": "new content"')
+    path.write_bytes(changed)
+    with pytest.raises(ValueError, match="source"):
+        rt.lifecycle.forget_records(layout, conn, domain="goal_thought", purge_bronze=True)
+    assert path.read_bytes() == changed
+    assert conn.execute("SELECT count(*) FROM records WHERE status='active'").fetchone()[0] == len(ids)
+    assert all(not rt.db.is_tombstoned_dedup_key(layout.tombstones_db, key)
+               for key, in conn.execute("SELECT dedup_key FROM records"))
+    search = rt.db.connect_search(layout.search_db, read_only=True)
+    try:
+        assert search.execute("SELECT count(*) FROM records_fts").fetchone()[0] == 3
+    finally:
+        search.close()
+
+
+def test_unknown_or_shared_source_is_never_unlinked_as_a_fallback(purge_store, capsys):
+    layout, conn, _ = purge_store
+    _, ids = _thoughts_for_purge(purge_store)
+    path = layout.screen_time_dir / "daily.json"
+    data = b'[{"app":"first"},{"app":"keep"}]'
+    path.write_bytes(data)
+    conn.execute("UPDATE records SET source_raw_ref='bronze/screen_time/daily.json'")
+    conn.commit()
+    rc = rt.cli.main([
+        "--pds-root", str(layout.root), "forget", "--record-id", ids[0], "--purge-bronze",
+    ])
+    assert rc == 1
+    assert "source" in json.loads(capsys.readouterr().out)["error"]
+    assert path.read_bytes() == data
+    assert conn.execute("SELECT count(*) FROM records").fetchone()[0] == 3
+
+
+def test_purge_second_write_failure_restores_files_indexes_and_dedup_guard(purge_store, monkeypatch):
+    layout, conn, scanner = purge_store
+    path, _ = _thoughts_for_purge(purge_store)
+    other = layout.thoughts_dir / "next.jsonl"
+    other.write_text('{"occurred_at":"2026-01-04T12:00:00+08:00","text":"other"}\n')
+    rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)
+    rt.db.rebuild_search_index(conn, layout.search_db)
+    before = {p: p.read_bytes() for p in (path, other)}
+    keys = [row[0] for row in conn.execute("SELECT dedup_key FROM records")]
+    replace = os.replace
+    calls = []
+
+    def fail_second(src, dst):
+        calls.append(dst)
+        if len(calls) == 2:
+            raise OSError("simulated write failure")
+        return replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_second)
+        with pytest.raises(OSError, match="simulated write failure"):
+            rt.lifecycle.forget_records(layout, conn, domain="goal_thought", purge_bronze=True)
+    assert set(calls[:2]) == set(before)
+    assert {p: p.read_bytes() for p in layout.thoughts_dir.iterdir()} == before
+    assert not conn.in_transaction
+    assert conn.execute("SELECT count(*) FROM records WHERE status='active'").fetchone()[0] == 4
+    assert all(not rt.db.is_tombstoned_dedup_key(layout.tombstones_db, key) for key in keys)
+    search = rt.db.connect_search(layout.search_db, read_only=True)
+    try:
+        for table in ("records_fts", "records_vec"):
+            assert search.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 4
+    finally:
+        search.close()
+    assert rt.lifecycle.forget_records(
+        layout, conn, domain="goal_thought", purge_bronze=True
+    )["bronze_purged"] == 4
+
+
+def test_purge_rechecks_original_after_planning(purge_store, monkeypatch):
+    layout, conn, _ = purge_store
+    path, ids = _thoughts_for_purge(purge_store)
+    changed = path.read_bytes() + b'{"text":"appended by another writer"}\n'
+    original = rt.lifecycle.bronze.plan_purge
+
+    def append_after_planning(*args):
+        plan = original(*args)
+        path.write_bytes(changed)
+        return plan
+
+    monkeypatch.setattr(rt.lifecycle.bronze, "plan_purge", append_after_planning)
+    with pytest.raises(ValueError, match="source changed"):
+        rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
+    assert path.read_bytes() == changed
+    assert conn.execute("SELECT count(*) FROM records WHERE status='active'").fetchone()[0] == 3
+
+
+def _simulate_pre_migration_store(conn, native_ids):
+    conn.execute("DROP TABLE bronze_units")
+    conn.execute("DROP INDEX idx_records_raw_ref")
+    conn.execute("DELETE FROM schema_migrations WHERE version='0002_bronze_units'")
+    if not native_ids:
+        for row in conn.execute("SELECT * FROM records").fetchall():
+            key = rt.schema.compute_dedup_key(
+                row["source_system"], occurred_at=row["occurred_at"],
+                extra=f"goal_thought:fleeting_thought:{row['source_raw_ref']}",
+            )
+            conn.execute("UPDATE records SET dedup_key=? WHERE record_id=?", (key, row["record_id"]))
+    conn.commit()
+    assert rt.db.apply_migrations(conn) == ["0002_bronze_units"]
+    assert rt.db.apply_migrations(conn) == []
+
+
+@pytest.mark.parametrize("native_ids", [True, False])
+def test_pre_migration_records_still_support_selective_purge(purge_store, native_ids):
+    layout, conn, scanner = purge_store
+    path, ids = _thoughts_for_purge(purge_store, native_ids=native_ids)
+    _simulate_pre_migration_store(conn, native_ids)
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 0
+    rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
+    assert [json.loads(s)["text"] for s in path.read_text().splitlines()] == ["second", "keep"]
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 0
+    assert conn.execute("SELECT count(*) FROM records").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_replaying_intermediate_file_after_two_purges_cannot_revive_anonymous_rows(purge_store, legacy):
+    layout, conn, scanner = purge_store
+    path, ids = _thoughts_for_purge(purge_store, native_ids=False)
+    if legacy:
+        _simulate_pre_migration_store(conn, False)
+    full = path.read_bytes()
+    rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
+    intermediate = path.read_bytes()
+    rt.lifecycle.forget_records(layout, conn, record_id=ids[1], purge_bronze=True)
+    for earlier_version in (intermediate, full):
+        path.write_bytes(earlier_version)
+        assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 0
+        assert [r[0] for r in conn.execute("SELECT record_id FROM records")] == [ids[2]]
+
+
+def test_identical_anonymous_lines_still_represent_separate_occurrences(purge_store):
+    layout, conn, scanner = purge_store
+    path = layout.thoughts_dir / "repeated.jsonl"
+    line = b'{"occurred_at":"2026-01-01T12:00:00+08:00","text":"same"}\n'
+    path.write_bytes(line * 3)
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 3
+    ids = [r[0] for r in conn.execute("SELECT record_id FROM records ORDER BY source_raw_ref")]
+    rt.lifecycle.forget_records(layout, conn, record_id=ids[1], purge_bronze=True)
+    assert path.read_bytes() == line * 2
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 0
+    assert [r[0] for r in conn.execute("SELECT record_id FROM records ORDER BY source_raw_ref")] == ids[::2]
+
+
+def test_purge_exclusive_mail_removes_only_the_selected_message(purge_store):
+    layout, conn, scanner = purge_store
+    paths = [layout.maildir / f"{i}.eml" for i in range(2)]
+    for i, path in enumerate(paths):
+        path.write_bytes(
+            f"Message-ID: <sample-{i}@example.test>\r\nSubject: Note {i}\r\n\r\nBody\r\n".encode()
+        )
+    assert rt.ingestors.ingest_maildir(layout, conn, scanner)["inserted"] == 2
+    ids = dict(conn.execute("SELECT source_native_id, record_id FROM records"))
+    keep = paths[1].read_bytes()
+    rt.lifecycle.forget_records(layout, conn, record_id=ids["sample-0@example.test"], purge_bronze=True)
+    assert not paths[0].exists()
+    assert paths[1].read_bytes() == keep
+    assert rt.ingestors.ingest_maildir(layout, conn, scanner)["inserted"] == 0
+
+
+def test_purge_does_not_require_a_sql_parameter_per_survivor_or_target(purge_store):
+    layout, conn, scanner = purge_store
+    path = layout.thoughts_dir / "batch.jsonl"
+    path.write_text("".join(json.dumps({
+        "occurred_at": f"2026-01-{1 if i < 30 else 2:02}T12:00:00+08:00",
+        "native_id": f"item-{i}",
+        "text": str(i),
+    }) + "\n" for i in range(60)))
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 60
+    rt.db.rebuild_search_index(conn, layout.search_db)
+    if hasattr(conn, "setlimit"):
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 24)
+    result = rt.lifecycle.forget_records(
+        layout, conn, domain="goal_thought", before="2026-01-02", purge_bronze=True
+    )
+    assert result["bronze_purged"] == 30
+    assert [json.loads(line)["text"] for line in path.read_text().splitlines()] == [
+        str(i) for i in range(30, 60)
+    ]
+    assert dict(conn.execute("SELECT source_native_id, source_raw_ref FROM records")) == {
+        f"item-{i}": f"bronze/thoughts/batch.jsonl#L{i - 29}" for i in range(30, 60)
+    }
+
+
+def test_soft_forget_keeps_bronze_when_another_row_is_purged(purge_store):
+    layout, conn, _ = purge_store
+    path, ids = _thoughts_for_purge(purge_store)
+    before = path.read_bytes()
+    result = rt.lifecycle.forget_records(layout, conn, record_id=ids[1])
+    assert result["bronze_purged"] == 0 and path.read_bytes() == before
+    rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
+    assert path.read_bytes() == b"".join(before.splitlines(keepends=True)[1:])
+    row = conn.execute(
+        "SELECT status, source_raw_ref FROM records WHERE record_id=?", (ids[1],)
+    ).fetchone()
+    assert tuple(row) == ("tombstoned", "bronze/thoughts/items.jsonl#L1")
+
 
 def test_lifecycle_forget_purge_export_citations_and_cli(tmp_path: Path):
     layout, conn, vault = _seed_full_scenario(tmp_path)

@@ -12,6 +12,7 @@ import csv
 import email
 import email.parser
 import email.policy
+import hashlib
 import html as html_lib
 import io
 import json
@@ -28,7 +29,7 @@ from zoneinfo import ZoneInfo
 import yaml
 
 try:
-    from . import db
+    from . import bronze, db
     from .schema import (
         build_record,
         compute_dedup_key,
@@ -41,6 +42,7 @@ try:
     )
     from .security import AnchorVault, SecretScanner
 except ImportError:  # pragma: no cover
+    import bronze  # type: ignore[no-redef]
     import db  # type: ignore[no-redef]
     from schema import (  # type: ignore[no-redef]
         build_record,
@@ -282,7 +284,7 @@ def ingest_finance_csv(
             continue
 
         row_occ_counter: dict[tuple[str, int, str], int] = defaultdict(int)
-        for line_no, row in enumerate(reader, start=2):
+        for unit, row in zip(bronze.csv_units(raw_text), reader, strict=True):
             try:
                 system = (row.get("system") or row.get("source_system") or csv_path.stem).strip()
                 occ_raw = (row.get("occurred_at") or row.get("date") or row.get("交易时间") or "").strip()
@@ -350,7 +352,7 @@ def ingest_finance_csv(
                     source_system=system,
                     source_channel="csv_drop",
                     native_id=native_id,
-                    source_raw_ref=_rel_ref(layout, csv_path, f"#L{line_no}"),
+                    source_raw_ref=_rel_ref(layout, csv_path, f"#{unit.anchor}"),
                     ingestor_version="fin-importer/1.0.0",
                     sensitivity="L3",
                     authority_tier=tier,
@@ -362,7 +364,8 @@ def ingest_finance_csv(
                     tz_name=tz_name,
                 )
                 ok, _ = db.insert_record(
-                    conn, rec, tombstones_db=layout.tombstones_db, commit=not backfill_mode
+                    conn, rec, source_digest=unit.digest, tombstones_db=layout.tombstones_db,
+                    commit=not backfill_mode,
                 )
                 if ok:
                     stats["inserted"] += 1
@@ -409,7 +412,7 @@ def ingest_orders_csv(
             continue
 
         reader = csv.DictReader(io.StringIO(safe_text))
-        for line_no, row in enumerate(reader, start=2):
+        for unit, row in zip(bronze.csv_units(raw_text), reader, strict=True):
             occ_raw = (row.get("occurred_at") or row.get("order_time") or "").strip()
             amount_raw = (row.get("amount") or row.get("paid_amount") or "").strip()
             if not occ_raw or not amount_raw:
@@ -429,7 +432,7 @@ def ingest_orders_csv(
                 source_system=platform,
                 source_channel="csv_drop",
                 native_id=order_id,
-                source_raw_ref=_rel_ref(layout, csv_path, f"#L{line_no}"),
+                source_raw_ref=_rel_ref(layout, csv_path, f"#{unit.anchor}"),
                 ingestor_version="order-importer/1.0.0",
                 sensitivity="L2",
                 authority_tier=2,
@@ -450,7 +453,9 @@ def ingest_orders_csv(
                 tags=["ecommerce-order", platform.lower()],
                 tz_name=tz_name,
             )
-            ok, _ = db.insert_record(conn, rec, tombstones_db=layout.tombstones_db)
+            ok, _ = db.insert_record(
+                conn, rec, tombstones_db=layout.tombstones_db, source_digest=unit.digest,
+            )
             if ok:
                 stats["inserted"] += 1
             else:
@@ -556,6 +561,20 @@ def link_orders_to_payments(
 # 4. Fleeting Thoughts JSONL Ingestor (bronze/thoughts/*.jsonl)
 # ---------------------------------------------------------------------------
 
+def _insert_source_unit(
+    layout: db.PDSLayout, conn: sqlite3.Connection, record: dict[str, Any], unit: bronze.Unit,
+    *, legacy_key: str | None = None,
+) -> bool:
+    src = record["source"]
+    if not src.get("native_id"):
+        legacy_key = legacy_key or record["governance"]["dedup_key"]
+        record["governance"]["dedup_key"] = unit.anonymous_key(src["system"], src["raw_ref"])
+    ok, _ = db.insert_record(
+        conn, record, tombstones_db=layout.tombstones_db, source_digest=unit.digest, legacy_key=legacy_key,
+    )
+    return ok
+
+
 def ingest_thoughts_jsonl(
     layout: db.PDSLayout,
     conn: sqlite3.Connection,
@@ -568,7 +587,9 @@ def ingest_thoughts_jsonl(
     if not layout.thoughts_dir.is_dir():
         return stats
     for jpath in sorted(layout.thoughts_dir.glob("*.jsonl")):
-        for line_no, raw_line in enumerate(jpath.read_text(encoding="utf-8").splitlines(), start=1):
+        raw_text = jpath.read_text(encoding="utf-8")
+        for unit in bronze.jsonl_units(raw_text):
+            raw_line = raw_text[unit.start:unit.end].rstrip("\n")
             if not raw_line.strip():
                 continue
             safe_line, meta = _scan_and_tokenize(raw_line, scanner, vault, filename=jpath.name)
@@ -592,7 +613,7 @@ def ingest_thoughts_jsonl(
                 source_system=str(item.get("system") or "mobile_thought_capture"),
                 source_channel="syncthing_jsonl",
                 native_id=item.get("native_id"),
-                source_raw_ref=_rel_ref(layout, jpath, f"#L{line_no}"),
+                source_raw_ref=_rel_ref(layout, jpath, f"#{unit.anchor}"),
                 ingestor_version="thought-sync/1.0.0",
                 sensitivity="L2",
                 authority_tier=4,
@@ -608,8 +629,7 @@ def ingest_thoughts_jsonl(
                 tags=list(item.get("tags") or ["fleeting-idea"]),
                 tz_name=tz_name,
             )
-            ok, _ = db.insert_record(conn, rec, tombstones_db=layout.tombstones_db)
-            if ok:
+            if _insert_source_unit(layout, conn, rec, unit):
                 stats["inserted"] += 1
             else:
                 stats["duplicates"] += 1
@@ -638,7 +658,9 @@ def ingest_health_jsonl(
     step_buckets: dict[tuple[str, str], tuple[int, dict[str, Any], str]] = {}
 
     for jpath in sorted(layout.health_dir.rglob("*.jsonl")):
-        for line_no, raw_line in enumerate(jpath.read_text(encoding="utf-8").splitlines(), start=1):
+        raw_text = jpath.read_text(encoding="utf-8")
+        for unit in bronze.jsonl_units(raw_text):
+            raw_line = raw_text[unit.start:unit.end].rstrip("\n")
             if not raw_line.strip():
                 continue
             safe_line, _ = _scan_and_tokenize(raw_line, scanner, vault, filename=jpath.name)
@@ -652,7 +674,7 @@ def ingest_health_jsonl(
                 continue
 
             etype = str(item.get("entity_type") or "sleep_session")
-            ref = _rel_ref(layout, jpath, f"#L{line_no}")
+            ref = _rel_ref(layout, jpath, f"#{unit.anchor}")
 
             if etype == "step_bucket":
                 occ = str(item["occurred_at"])
@@ -706,8 +728,7 @@ def ingest_health_jsonl(
                     tags=["health", "sleep", sleep_type],
                     tz_name=tz_name,
                 )
-                ok, _ = db.insert_record(conn, rec, tombstones_db=layout.tombstones_db)
-                if ok:
+                if _insert_source_unit(layout, conn, rec, unit):
                     stats["inserted"] += 1
                 else:
                     stats["duplicates"] += 1
@@ -934,17 +955,26 @@ def ingest_calendar_ics(
             stats["quarantined"] += 1
             continue
 
-        blocks = re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", safe_text, re.DOTALL)
-        for idx, block in enumerate(blocks):
-            fields: dict[str, str] = {}
-            for line in block.splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    fields[k.split(";")[0].strip().upper()] = v.strip()
+        try:
+            units = list(bronze.calendar_units(raw_text))
+            sanitized = units if safe_text == raw_text else list(bronze.calendar_units(safe_text))
+            if len(sanitized) != len(units):
+                raise ValueError("calendar event count changed during preprocessing")
+        except ValueError:
+            stats["quarantined"] += 1
+            continue
+        for idx, unit in enumerate(units):
+            block = safe_text[sanitized[idx].start:sanitized[idx].end]
+            fields = bronze.event_fields(block)
             if "DTSTART" not in fields:
                 continue
-            uid = fields.get("UID") or f"{ics_path.stem}_{idx}"
-            rec_id_key = f"{uid}_{fields.get('RECURRENCE-ID', '')}".strip("_")
+            uid = fields.get("UID")
+            legacy_key = None
+            if not uid:
+                # Previous versions synthesized a UID from the event position.
+                legacy_key = compute_dedup_key(
+                    "vdirsyncer_caldav", native_id=bronze.event_native_id(f"{ics_path.stem}_{idx}", fields),
+                )
             start_iso = _parse_ics_dt(fields["DTSTART"], tz_name)
             end_iso = _parse_ics_dt(fields["DTEND"], tz_name) if "DTEND" in fields else None
             title = fields.get("SUMMARY", "Untitled Event")
@@ -957,8 +987,8 @@ def ingest_calendar_ics(
                 ended_at=end_iso,
                 source_system="vdirsyncer_caldav",
                 source_channel="caldav_ics",
-                native_id=rec_id_key,
-                source_raw_ref=_rel_ref(layout, ics_path, f"#vevent={idx}"),
+                native_id=bronze.event_native_id(uid, fields) if uid else None,
+                source_raw_ref=_rel_ref(layout, ics_path, f"#{unit.anchor}"),
                 ingestor_version="cal-sync/1.0.0",
                 sensitivity="L2",
                 authority_tier=2,
@@ -973,8 +1003,7 @@ def ingest_calendar_ics(
                 tags=["calendar", "external-meeting" if is_external else "internal-block"],
                 tz_name=tz_name,
             )
-            ok, _ = db.insert_record(conn, rec, tombstones_db=layout.tombstones_db)
-            if ok:
+            if _insert_source_unit(layout, conn, rec, unit, legacy_key=legacy_key):
                 stats["inserted"] += 1
             else:
                 stats["duplicates"] += 1
@@ -1122,7 +1151,9 @@ def ingest_maildir(
                 tags=email_tags,
                 tz_name=tz_name,
             )
-            ok, _ = db.insert_record(conn, rec, tombstones_db=layout.tombstones_db)
+            ok, _ = db.insert_record(
+                conn, rec, tombstones_db=layout.tombstones_db, source_digest=hashlib.sha256(raw_bytes).hexdigest(),
+            )
             if ok:
                 stats["inserted"] += 1
             else:
@@ -1159,7 +1190,7 @@ def ingest_holdings_csv(
             stats["quarantined"] += 1
             continue
         reader = csv.DictReader(io.StringIO(safe_text))
-        for line_no, row in enumerate(reader, start=2):
+        for unit, row in zip(bronze.csv_units(raw_text), reader, strict=True):
             occ = (row.get("occurred_at") or "").strip()
             symbol = (row.get("symbol") or "").strip()
             if not occ or not symbol:
@@ -1177,7 +1208,7 @@ def ingest_holdings_csv(
                 source_system=broker,
                 source_channel="csv_drop",
                 native_id=(row.get("native_id") or "").strip() or None,
-                source_raw_ref=_rel_ref(layout, csv_path, f"#L{line_no}"),
+                source_raw_ref=_rel_ref(layout, csv_path, f"#{unit.anchor}"),
                 ingestor_version="inv-importer/1.0.0",
                 sensitivity="L3",
                 authority_tier=1,
@@ -1198,7 +1229,9 @@ def ingest_holdings_csv(
                 tags=["investment", broker.lower()],
                 tz_name=tz_name,
             )
-            ok, _ = db.insert_record(conn, rec, tombstones_db=layout.tombstones_db)
+            ok, _ = db.insert_record(
+                conn, rec, tombstones_db=layout.tombstones_db, source_digest=unit.digest,
+            )
             if ok:
                 stats["inserted"] += 1
             else:

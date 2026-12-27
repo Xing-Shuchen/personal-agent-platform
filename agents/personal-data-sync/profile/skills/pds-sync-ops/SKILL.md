@@ -15,3 +15,9 @@ description: PDS 同步运维、历史回填（Backfill）、记录擦除（Forg
 - 精准撤销/硬销毁：`.venv/bin/python agents/personal-data-sync/runtime/cli.py forget --record-id <id> [--purge-bronze]`
 - 全量便携导出：`.venv/bin/python agents/personal-data-sync/runtime/cli.py export --bundle var/personal-data-sync/pds_portable.tar.gz`
 - 校验回复引用准确性：`.venv/bin/python agents/personal-data-sync/runtime/cli.py verify-citations <file>`
+
+## 原件清除
+
+`forget` 默认只撤销记录。指定 `--purge-bronze` 时，JSONL 按条目、CSV 按含引号和跨行字段的逻辑记录、ICS 按完整的 VEVENT 清除。只有经验证且由单条记录独占的 Maildir 邮件才会整件移除。
+
+遇到原件内容已变、身份不明、聚合记录或无法拆分的共享文件，命令返回错误。请核对原件与导入记录的对应关系，保留有冲突的文件，避免手动按旧行号清除。不要把软撤销或清除失败报告为原件已经销毁。

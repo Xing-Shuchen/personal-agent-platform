@@ -366,7 +366,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_fgt.add_argument("--record-id", default=None)
     s_fgt.add_argument("--domain", default=None)
     s_fgt.add_argument("--before", default=None, help="YYYY-MM-DD upper bound")
-    s_fgt.add_argument("--purge-bronze", action="store_true")
+    s_fgt.add_argument(
+        "--purge-bronze", action="store_true",
+        help="Erase verified source records. Stop if a shared file cannot be split safely.",
+    )
     s_fgt.set_defaults(func=cmd_forget)
 
     s_exp = sub.add_parser("export", help="Export zero-vendor-lock-in portable bundle")

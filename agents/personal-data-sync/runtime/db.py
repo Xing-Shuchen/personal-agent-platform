@@ -251,12 +251,16 @@ def init_tombstones_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def is_tombstoned_dedup_key(tombstones_db: Path, dedup_key: str) -> bool:
+def is_tombstoned_dedup_key(
+    tombstones_db: Path, dedup_key: str, *, legacy_key: str | None = None,
+) -> bool:
     if not tombstones_db.is_file():
         return False
     conn = init_tombstones_db(tombstones_db)
     try:
-        row = conn.execute("SELECT 1 FROM tombstones WHERE dedup_key = ?", (dedup_key,)).fetchone()
+        row = conn.execute(
+            "SELECT 1 FROM tombstones WHERE dedup_key IN (?, ?)", (dedup_key, legacy_key)
+        ).fetchone()
         return row is not None
     finally:
         conn.close()
@@ -436,6 +440,8 @@ def insert_record(
     record: dict[str, Any],
     *,
     tombstones_db: Path | None = None,
+    source_digest: str | None = None,
+    legacy_key: str | None = None,
     commit: bool = True,
 ) -> tuple[bool, str]:
     """Idempotently insert a validated PDSRecord v1 into Silver `records`.
@@ -444,13 +450,24 @@ def insert_record(
     ``"inserted"``, ``"duplicate_ignored"``, ``"tombstoned_skipped"``.
     """
     validate_record(record)
-    dedup_key = record["governance"]["dedup_key"]
-    if tombstones_db is not None and is_tombstoned_dedup_key(tombstones_db, dedup_key):
-        return False, "tombstoned_skipped"
-
     ts = record["timestamps"]
     src = record["source"]
     gov = record["governance"]
+    dedup_key = gov["dedup_key"]
+    if tombstones_db is not None and is_tombstoned_dedup_key(
+        tombstones_db, dedup_key, legacy_key=legacy_key
+    ):
+        return False, "tombstoned_skipped"
+
+    # Without a native ID the fallback dedup key can include a line number
+    # or occurrence index. Compaction can change both for an unchanged row.
+    if source_digest and not src.get("native_id") and conn.execute(
+        """SELECT 1 FROM records r LEFT JOIN bronze_units u USING(record_id)
+           WHERE r.source_raw_ref = ? AND r.source_system = ?
+             AND (u.digest = ? OR (u.digest IS NULL AND r.dedup_key = ?))""",
+        (src["raw_ref"], src["system"], source_digest, legacy_key),
+    ).fetchone():
+        return False, "duplicate_ignored"
     occ_ms = to_utc_ms(parse_iso_datetime(ts["occurred_at"], ts["timezone"]))
 
     cur = conn.execute(
@@ -494,6 +511,11 @@ def insert_record(
             json.dumps(record["payload"], ensure_ascii=False),
         ),
     )
+    if cur.rowcount and source_digest:
+        conn.execute(
+            "INSERT INTO bronze_units (record_id, digest) VALUES (?, ?)",
+            (record["record_id"], source_digest),
+        )
     if commit:
         conn.commit()
     if cur.rowcount == 0:
