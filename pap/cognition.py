@@ -28,7 +28,7 @@ from pap.retrieval import (TRANSFORMER_MODEL_ID, cosine, embedding, hard_filter,
 import yaml
 
 SCHEMA_VERSION = "3"
-SCANNER_VERSION = "2"
+SCANNER_VERSION = "3"
 SEGMENTER_VERSION = "markdown-heading-v1"
 PROVENANCE_RULES_VERSION = "1"
 MAX_RESULT_LIMIT = 20
@@ -77,7 +77,7 @@ def classify(path: str, meta: dict[str, Any], text: str) -> dict[str, Any]:
     """Conservative document-level defaults; segment adapters may refine later."""
     p = path.replace("\\", "/")
     typ = str(meta.get("type") or "")
-    if "/原文素材/" in p or typ == "source-material":
+    if "/原文素材/" in f"/{p}" or typ == "source-material":
         return dict(source_type="source_material", voice="external", origin_type="source_material", assertion_kind="claim", retrieval_only=0, requires_source_verification=1)
     if p.startswith("Clippings/"):
         return dict(source_type="clipping", voice="external", origin_type="saved_external", assertion_kind="claim", retrieval_only=0, requires_source_verification=1)
@@ -274,19 +274,46 @@ class Index:
         counts = json.loads(row[0]) if row else {}
         return {"index_path": str(self.path), "generation": generation, "documents": self.db.execute("SELECT count(*) FROM documents WHERE deleted=0").fetchone()[0], "evidence_units": self.db.execute("SELECT count(*) FROM evidence_units WHERE active=1").fetchone()[0], "fts": self.db.execute("SELECT count(*) FROM evidence_fts").fetchone()[0], "pruned_units": counts.get("pruned_units", 0), "pruned_revisions": counts.get("pruned_revisions", 0), "failed_generations": self.db.execute("SELECT count(*) FROM index_generations WHERE status='FAILED'").fetchone()[0], "versions": {"schema": SCHEMA_VERSION, "scanner": SCANNER_VERSION, "segmenter": SEGMENTER_VERSION, "provenance_rules": PROVENANCE_RULES_VERSION}}
 
-    def _document_id(self, vault: Path, path: str, intrinsic: str | None, content_hash: str) -> str:
-        row = self.db.execute("SELECT document_id FROM documents WHERE current_path=?", (path,)).fetchone()
-        if row:
-            return row["document_id"]
+    def _document_identity(
+        self, vault: Path, path: str, meta: dict[str, Any], content_hash: str, source_type: str,
+    ) -> tuple[str, str | None, bool]:
+        # Event and thread IDs describe associations, not the identity of a
+        # quote. Legacy materials without a quote/source ID use path + bytes.
+        keys = ("id", "source_id", "yinxiang_guid", "zotero-key")
+        if source_type == "source_material":
+            keys = ("quote_id", *keys)
+        else:
+            keys += ("event_id", "thread_id")
+        intrinsic = next((f"{key}:{meta[key]}" for key in keys if meta.get(key)), None)
+        current = self.db.execute("SELECT document_id FROM documents WHERE current_path=?", (path,)).fetchone()
+        conflict = False
         if intrinsic:
-            row = self.db.execute("SELECT document_id FROM documents WHERE intrinsic_id=?", (intrinsic,)).fetchone()
-            if row: return row[0]
-        row = self.db.execute("SELECT document_id,current_path FROM documents WHERE content_hash=? AND deleted=0", (content_hash,)).fetchone()
-        # A missing former path + exact bytes is a safe rename.  Two extant files
-        # with equal text are duplicates, not the same logical document.
-        if row and not (vault / row["current_path"]).exists():
-            return row["document_id"]
-        return "doc_" + digest(path + content_hash)[:24]
+            owner = self.db.execute(
+                "SELECT document_id,current_path FROM documents WHERE intrinsic_id=?", (intrinsic,),
+            ).fetchone()
+            if owner and owner["current_path"] != path:
+                if current is None and not (vault / owner["current_path"]).exists():
+                    return owner["document_id"], intrinsic, False
+                # Two present files are distinct even if their metadata was
+                # copied. Keep both searchable and report the collision.
+                conflict, intrinsic = True, None
+        if current:
+            return current["document_id"], intrinsic, conflict
+        missing = [r[0] for r in self.db.execute(
+            "SELECT document_id,current_path FROM documents WHERE content_hash=? AND deleted=0",
+            (content_hash,),
+        ) if not (vault / r["current_path"]).exists()]
+        if len(missing) == 1:
+            return missing[0], intrinsic, conflict
+
+        # A pre-upgrade merge or a rename can leave the original path-based
+        # hash occupied by another live document. Never upsert into it.
+        candidate = "doc_" + digest(path + content_hash)[:24]
+        suffix = 0
+        while self.db.execute("SELECT 1 FROM documents WHERE document_id=?", (candidate,)).fetchone():
+            suffix += 1
+            candidate = "doc_" + digest(f"{path}:{content_hash}:{suffix}")[:24]
+        return candidate, intrinsic, conflict
 
     @staticmethod
     def _observed_build(function):
@@ -310,7 +337,7 @@ class Index:
             raise FileNotFoundError(f"Vault directory unavailable: {vault}")
         files = sorted(p for p in vault.rglob("*.md") if not any(x in SKIP for x in p.relative_to(vault).parts))
         if dry_run: return {"candidates": len(files), "dry_run": True}
-        seen: set[str] = set(); skipped = failed = 0
+        seen: set[str] = set(); skipped = failed = identity_conflicts = 0
         embeddings_enabled = self.retrieval_flags()["candidate_retrieval_embeddings_enabled"]
         version = json.dumps([SCHEMA_VERSION, SCANNER_VERSION, SEGMENTER_VERSION, PROVENANCE_RULES_VERSION])
         try:
@@ -338,15 +365,14 @@ class Index:
                     continue
                 content_hash = digest(raw); normalized_hash = digest(normalize(raw))
                 meta, body, base = parse_markdown(raw)
-                # Namespace source IDs by their field; a Thread ID is not an ID
-                # for every source-material file attached to that Thread.
-                intrinsic = next((f"{k}:{meta[k]}" for k in ("id", "source_id", "yinxiang_guid", "zotero-key", "event_id", "thread_id") if meta.get(k)), None)
-                doc_id = self._document_id(vault, path, intrinsic, content_hash); seen.add(doc_id)
+                c = classify(path, meta, body)
+                doc_id, intrinsic, conflict = self._document_identity(vault, path, meta, content_hash, c["source_type"])
+                identity_conflicts += int(conflict)
+                seen.add(doc_id)
                 old = self.db.execute(
                     "SELECT current_path, content_hash, current_revision, deleted, intrinsic_id, "
                     "projection_version FROM documents WHERE document_id=?", (doc_id,),
                 ).fetchone()
-                c = classify(path, meta, body)
                 if (old and not old["deleted"] and old["content_hash"] == content_hash
                         and old["projection_version"] == version and old["intrinsic_id"] == intrinsic
                         and (old["current_path"] == path or (
@@ -418,7 +444,7 @@ class Index:
                 self.db.execute("UPDATE documents SET deleted=1 WHERE deleted=0")
             pruned = self._prune_superseded()
             self._ensure_embeddings()
-            counts = {"candidates":len(files),"skipped":skipped,"failed":failed,"documents":len(seen),"evidence":self.db.execute("SELECT count(*) FROM evidence_units WHERE active=1").fetchone()[0],**pruned}
+            counts = {"identity_conflicts":identity_conflicts,"candidates":len(files),"skipped":skipped,"failed":failed,"documents":len(seen),"evidence":self.db.execute("SELECT count(*) FROM evidence_units WHERE active=1").fetchone()[0],**pruned}
             self.db.execute("UPDATE index_generations SET status='COMPLETE',completed_at=?,counts_json=? WHERE generation_id=?", (now(),json.dumps(counts),generation)); self.db.commit(); return {"generation":generation,**counts}
         except Exception as exc:
             try:

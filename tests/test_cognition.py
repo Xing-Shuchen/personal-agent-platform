@@ -218,3 +218,57 @@ def test_first_build_repairs_a_legacy_move_already_cached_at_the_new_path(tmp_pa
         assert idx.build(vault)["skipped"] == 1
     finally:
         idx.close()
+
+
+@pytest.mark.parametrize("ids", [
+    ("", ""), ("quote_id: q1", "quote_id: q2"), ("source_id: s", "source_id: s"),
+    ("quote_id: same", "quote_id: same"), ("id: repeated", "id: repeated"),
+])
+def test_quote_documents_never_collapse_on_shared_event_or_duplicate_ids(tmp_path, monkeypatch, ids):
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    vault = tmp_path / "vault"
+    prefix = "2Area/41 新闻及事件/原文素材/"
+    for name, field in zip(("first", "second"), ids):
+        write(vault, prefix + name + ".md",
+              f"---\ntype: source-material\nthread_id: t1\nevent_id: e1\n{field}\n---\n{name}text")
+    idx = Index(tmp_path / "index.db")
+    try:
+        result = idx.build(vault)
+        assert result["documents"] == result["evidence"] == 2
+        assert result["identity_conflicts"] == int(bool(ids[0]) and ids[0] == ids[1])
+        before = {r["current_path"]: r["document_id"] for r in idx.db.execute("SELECT * FROM documents")}
+        assert len(set(before.values())) == 2
+        assert idx.build(vault)["skipped"] == 2
+        for name in ("first", "second"):
+            hit, = idx.search(name + "text")
+            assert hit["source_path"] == prefix + name + ".md"
+            assert idx.get(hit["evidence_id"])["document_id"] == before[hit["source_path"]]
+        (vault / prefix / "first.md").unlink()
+        idx.build(vault)
+        assert not idx.search("firsttext") and len(idx.search("secondtext")) == 1
+    finally:
+        idx.close()
+
+
+def test_legacy_merged_quote_identity_recovers_both_paths_on_rebuild(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    vault = tmp_path / "vault"
+    body = "---\ntype: source-material\nevent_id: shared\n---\n"
+    one = write(vault, "quotes/1.md", body + "alphaquote")
+    idx = Index(tmp_path / "index.db")
+    try:
+        idx.build(vault)
+        first_id = idx.get(idx.search("alphaquote")[0]["evidence_id"])["document_id"]
+        one.unlink()
+        write(vault, "quotes/2.md", body + "betaquote")
+        idx.db.execute("UPDATE documents SET current_path='quotes/2.md', intrinsic_id='event_id:shared'")
+        idx.db.commit()
+        idx.build(vault)
+        write(vault, "quotes/1.md", body + "alphaquote")
+        assert idx.build(vault)["documents"] == 2
+        beta = idx.get(idx.search("betaquote")[0]["evidence_id"])
+        alpha = idx.get(idx.search("alphaquote")[0]["evidence_id"])
+        assert beta["document_id"] == first_id != alpha["document_id"]
+        assert idx.build(vault)["skipped"] == 2
+    finally:
+        idx.close()

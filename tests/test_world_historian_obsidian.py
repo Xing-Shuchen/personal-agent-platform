@@ -713,3 +713,34 @@ def test_quote_reassignment_and_source_correction_invalidate_dependent_threads(t
     assert updated["touched_threads"] == ["beta"]
     corrected = db.store_bundle(conn, {"sources": [dict(source, title="Corrected")]})
     assert corrected["touched_threads"] == ["alpha", "beta"]
+
+
+def test_multiple_quotes_survive_chronicle_export_and_cognition_rebuild(tmp_path, monkeypatch):
+    from pap.cognition import Index
+
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    conn = fresh(tmp_path)
+    bundle = quote_bundle()
+    bundle["quotes"].append(dict(bundle["quotes"][0], ref="q2", slug="other", quote_text="secondquotation"))
+    result = db.store_bundle(conn, bundle)
+    vault, outcome = sync(conn, tmp_path, result["touched_threads"])
+    assert not outcome["errors"]
+    idx = Index(tmp_path / "vault-index.sqlite")
+    try:
+        assert idx.build(vault)["documents"] == 3
+        material_ids = {r[0] for r in idx.db.execute(
+            "SELECT intrinsic_id FROM documents WHERE source_type='source_material'"
+        )}
+        assert material_ids == {"quote_id:" + result["refs"][k] for k in ("q1", "q2")}
+        original = idx.get(idx.search("secondquotation")[0]["evidence_id"])
+        path = vault / original["source_path"]
+        new = path.with_name("renamed.md")
+        path.rename(new)
+        new.write_text(new.read_text().replace("secondquotation", "correctedquotation"))
+        idx.build(vault)
+        updated = idx.get(idx.search("correctedquotation")[0]["evidence_id"])
+        assert updated["document_id"] == original["document_id"]
+        assert updated["source_path"] == "原文素材/renamed.md"
+        assert len(idx.search("changed", source_type="source_material")) == 1
+    finally:
+        idx.close()
