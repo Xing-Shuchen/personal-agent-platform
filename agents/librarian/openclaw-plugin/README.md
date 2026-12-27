@@ -88,6 +88,14 @@ in OpenClaw config. Each source reports success or an error code in
 physical photo processing. The WeRead book list is explicit; adding books
 requires updating this config.
 
+A deleted source item with local corrections stays searchable until review.
+Use `pending_koodo_reconciliation` or `pending_weread_reconciliation` for the
+owner. A `conflict_type` of `deletion` identifies a removal. Pass the listed
+key, trace revision and `expected_pending_sha256` to `reconcile_koodo_note`
+or `reconcile_weread_record`. Set `accept_source=True` to archive the trace
+or `False` to keep the local text. Refresh the list after a revision conflict.
+An unexpectedly empty source still needs explicit confirmation.
+
 Run local tests:
 
 ```bash

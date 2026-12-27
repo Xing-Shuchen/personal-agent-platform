@@ -193,3 +193,41 @@ def test_koodo_decision_rejects_a_newer_source_or_local_revision(tmp_path, accep
         accepted = reconcile_koodo_note(lib, "owner_a", "reader_1", "note-1", second["trace_revision"],
                                         accept_source=accept, expected_pending_sha256=second["pending_sha256"])
         assert accepted["content"]["printed_text"]["text"] == ("Edit B" if accept else "Manual")
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_koodo_deletion_replaces_held_edit_and_preserves_retained_text(tmp_path, accept):
+    books, notes = _source_databases(tmp_path)
+    with Library(tmp_path / "library") as lib:
+        def sync():
+            return sync_koodo_sqlite(lib, "owner_a", "reader_1", books, notes)
+
+        sync()
+        trace = search(lib, "owner_a", "First passage")[0]
+        correct_trace(lib, "owner_a", trace["id"], 1, printed_text="Manual", reason="checked")
+        with sqlite3.connect(notes) as db:
+            db.execute("UPDATE notes SET text='Updated' WHERE key='note-1'")
+        assert sync()["pending"] == 1
+        edit, = pending_koodo_reconciliation(lib, "owner_a")
+        with sqlite3.connect(notes) as db:
+            db.execute("CREATE TABLE saved AS SELECT * FROM notes WHERE key='note-1'")
+            db.execute("DELETE FROM notes WHERE key='note-1'")
+            db.execute("UPDATE notes SET text='Next passage'")
+        result = sync()
+        assert result["pending"] == result["updated"] == 1
+        removal, = pending_koodo_reconciliation(lib, "owner_a")
+        assert removal["conflict_type"] == "deletion"
+        assert sync()["pending"] == 1
+        with pytest.raises(LibrarianError) as conflict:
+            reconcile_koodo_note(lib, "owner_a", "reader_1", "note-1", 2,
+                                 accept_source=accept, expected_pending_sha256=edit["pending_sha256"])
+        assert conflict.value.code == "REVISION_CONFLICT"
+        reviewed = reconcile_koodo_note(lib, "owner_a", "reader_1", "note-1", 2,
+                                        accept_source=accept, expected_pending_sha256=removal["pending_sha256"])
+        assert reviewed["status"] == ("superseded" if accept else "active")
+        assert sync()["pending"] == 0
+        with sqlite3.connect(notes) as db:
+            db.execute("INSERT INTO notes SELECT * FROM saved")
+        assert sync()["pending"] == int(not accept)
+        assert bool(search(lib, "owner_a", "Manual")) is not accept
+        assert bool(search(lib, "owner_a", "Updated")) is accept

@@ -100,10 +100,9 @@ def test_koodo_refuses_to_retire_user_corrected_trace(tmp_path):
         with sqlite3.connect(notes) as db:
             db.execute("DELETE FROM notes WHERE key='note-1'")
         # Mirrors the WeRead guard: the correction must not vanish silently.
-        with pytest.raises(LibrarianError) as error:
-            sync_koodo_sqlite(lib, "owner_a", "reader_1", books, notes,
-                              allow_empty_source=True)
-        assert error.value.code == "RECONCILIATION_REQUIRED"
+        result = sync_koodo_sqlite(lib, "owner_a", "reader_1", books, notes,
+                                   allow_empty_source=True)
+        assert result["pending"] == 1 and result["deleted"] == 0
         assert lib.get("owner_a", "ReadingTrace", review["id"])["status"] == "active"
         assert search(lib, "owner_a", "User corrected passage")
 

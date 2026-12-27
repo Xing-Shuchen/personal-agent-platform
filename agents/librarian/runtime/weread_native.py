@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .koodo_native import _revise
+from .native_sync import NativeRecords, _revise
 from .pipeline import _repair_trace_index_best_effort
 from .store import Library, LibrarianError, _json, _now, _unknown_time, validate
 
@@ -171,17 +171,8 @@ def sync_weread_book(lib: Library, owner_id: str, source_id: str, book: dict[str
                 (owner_id, source_id, key)).fetchone()
             if row and row["book_id"] != book_id:
                 raise LibrarianError("RECONCILIATION_REQUIRED", "WeRead record moved between books")
-            if row and row["state"] == "active" and row["accepted_sha256"] == digest:
-                counts["unchanged"] += 1
-                continue
-            if row and row["state"] == "pending" and row["pending_sha256"] == digest:
-                counts["pending"] += 1
-                continue
-            if row and row["state"] == "pending" and row["accepted_sha256"] == digest:
-                lib.db.execute("UPDATE weread_native_records SET state='active',pending_sha256=NULL,pending_asset=NULL "
-                               "WHERE owner_id=? AND source_id=? AND record_key=?",
-                               (owner_id, source_id, key))
-                counts["unchanged"] += 1
+            if row and (result := NativeRecords.WEREAD.replay(lib, row, digest)):
+                counts[result] += 1
                 continue
             asset = lib._save_object(raw, "application/json")
             if row is None:
@@ -219,7 +210,7 @@ def sync_weread_book(lib: Library, owner_id: str, source_id: str, book: dict[str
                 counts["created"] += 1
                 continue
             prior = lib.get(owner_id, "ReadingTrace", row["trace_id"])
-            if row["state"] != "deleted" and not _matches_source(lib, prior):
+            if prior["status"] != "superseded" and not _matches_source(lib, prior):
                 lib.db.execute("UPDATE weread_native_records SET state='pending',pending_sha256=?,pending_asset=? "
                                "WHERE owner_id=? AND source_id=? AND record_key=?",
                                (digest, _json(asset), owner_id, source_id, key))
@@ -232,71 +223,35 @@ def sync_weread_book(lib: Library, owner_id: str, source_id: str, book: dict[str
                            (digest, owner_id, source_id, key))
             counts["updated"] += 1
         for row in lib.db.execute(
-                "SELECT record_key,trace_id,state FROM weread_native_records "
+                "SELECT * FROM weread_native_records "
                 "WHERE owner_id=? AND source_id=? AND book_id=?",
                 (owner_id, source_id, book_id)).fetchall():
             if row["record_key"] in seen or row["state"] == "deleted":
                 continue
-            prior = lib.get(owner_id, "ReadingTrace", row["trace_id"])
-            if row["state"] == "pending" or not _matches_source(lib, prior):
-                raise LibrarianError("RECONCILIATION_REQUIRED", "corrected WeRead record was removed")
-            _revise(lib, owner_id, prior, status="superseded",
-                    reason="WeRead source record removed", source_id=source_id)
-            lib.db.execute("UPDATE weread_native_records SET state='deleted',pending_sha256=NULL,pending_asset=NULL "
-                           "WHERE owner_id=? AND source_id=? AND record_key=?",
-                           (owner_id, source_id, row["record_key"]))
-            counts["deleted"] += 1
+            counts[NativeRecords.WEREAD.remove(lib, row, _matches_source)] += 1
     _repair_trace_index_best_effort(lib, owner_id)
     return counts
 
 
 def pending_weread_reconciliation(lib: Library, owner_id: str) -> list[dict[str, Any]]:
-    if not owner_id:
-        raise LibrarianError("VALIDATION_FAILED", "trusted owner required")
-    rows = lib.db.execute(
-        "SELECT n.source_id,n.record_key,n.trace_id,n.pending_sha256,r.revision AS trace_revision "
-        "FROM weread_native_records n JOIN records r ON r.owner_id=n.owner_id AND r.id=n.trace_id "
-        "AND r.model='ReadingTrace' AND r.current=1 "
-        "WHERE n.owner_id=? AND n.state='pending' ORDER BY n.source_id,n.record_key", (owner_id,))
-    return [dict(row) for row in rows]
+    """List held edits and deletions for this owner."""
+    return NativeRecords.WEREAD.pending(lib, owner_id)
 
 
 def reconcile_weread_record(lib: Library, owner_id: str, source_id: str,
                             record_key: str, expected_trace_revision: int, *,
                             accept_source: bool, expected_pending_sha256: str | None = None) -> dict[str, Any]:
-    with lib.transaction():
-        row = lib.db.execute(
-            "SELECT * FROM weread_native_records WHERE owner_id=? AND source_id=? AND record_key=?",
-            (owner_id, source_id, record_key)).fetchone()
-        if row is None:
-            raise LibrarianError("UNAUTHORIZED", "WeRead record not found for owner")
-        if row["state"] != "pending" or not row["pending_asset"]:
-            raise LibrarianError("INVALID_STATE_TRANSITION", "WeRead record has no pending edit")
-        prior = lib.get(owner_id, "ReadingTrace", row["trace_id"])
-        if prior["revision"] != expected_trace_revision:
-            raise LibrarianError("REVISION_CONFLICT", "trace revision changed")
-        asset = json.loads(row["pending_asset"])
-        if (not expected_pending_sha256 or expected_pending_sha256 != row["pending_sha256"]
-                or asset.get("sha256") != expected_pending_sha256):
-            raise LibrarianError("REVISION_CONFLICT", "pending source edit changed or was not reviewed; refresh it")
-        item = json.loads(lib._read_object(asset))
+    """Accept the reviewed change (archive on deletion) or retain the local correction."""
+    def fields(row, item):
         record = item["record"]
         actual_key = f"{item['kind']}:{record['bookmarkId' if item['kind'] == 'bookmark' else 'reviewId']}"
         if item["book"].get("bookId") != row["book_id"] or actual_key != record_key:
             raise LibrarianError("VALIDATION_FAILED", "pending WeRead identity changed")
-        revised = _revise(
-            lib, owner_id, prior,
-            fields={**_fields(item), "marked_at": _time(record)} if accept_source else None,
-            asset=asset, reason=("WeRead source edit accepted" if accept_source
-                                 else "WeRead source edit linked; user correction retained"),
-            source_id=source_id)
-        lib.db.execute(
-            "UPDATE weread_native_records SET accepted_sha256=pending_sha256,state='active',"
-            "pending_sha256=NULL,pending_asset=NULL "
-            "WHERE owner_id=? AND source_id=? AND record_key=?",
-            (owner_id, source_id, record_key))
-    _repair_trace_index_best_effort(lib, owner_id)
-    return revised
+        return {**_fields(item), "marked_at": _time(record)}
+
+    return NativeRecords.WEREAD.reconcile(
+        lib, owner_id, source_id, record_key, expected_trace_revision,
+        accept_source, expected_pending_sha256, fields)
 
 
 def main() -> None:
