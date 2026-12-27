@@ -24,7 +24,7 @@ def _load_package_modules():
     pkg.__path__ = [str(CADRE_RUNTIME)]
     sys.modules[pkg_name] = pkg
     loaded = {}
-    for mod_name in ("db", "resolver", "collectors", "gate_precheck", "obsidian", "cli"):
+    for mod_name in ("db", "resolver", "collectors", "gate_precheck", "obsidian", "cli", "video_archive"):
         full_name = f"{pkg_name}.{mod_name}"
         spec = importlib.util.spec_from_file_location(full_name, CADRE_RUNTIME / f"{mod_name}.py")
         assert spec is not None and spec.loader is not None
@@ -839,7 +839,7 @@ def test_cli_end_to_end(tmp_path: Path, capsys):
     db_path = tmp_path / "cli_cadre.sqlite3"
     assert cli_mod.main(["--db", str(db_path), "migrate", "--seed"]) == 0
     mig_out = json.loads(capsys.readouterr().out)
-    assert mig_out["total"] == 3
+    assert mig_out["total"] == 4
     assert mig_out["seed"]["lineage_pairs_added"] >= 80
 
     bundle_path = tmp_path / "bundle.json"
@@ -896,3 +896,72 @@ def test_agent_manifest_validates():
     assert spec.enabled is False
     assert spec.proactive_enabled is True
     assert len(spec.jobs) >= 2
+
+
+def test_video_review_replay_and_fact_isolation(cadre_conn, tmp_path):
+    video = _mods["video_archive"]
+    conn, _ = cadre_conn
+    vid = video.video_id("https://youtu.be/abcdefghijk?si=ignored")
+    folder = tmp_path / vid
+    folder.mkdir()
+    video.write(folder/"metadata.json", video.dump(dict(id=vid, title="访谈", channel="频道", duration=10)))
+    raw = dict(method="ocr", rows=[dict(start=0, end=1000, text="  序言 "),
+                                  dict(start=3000, end=4000, text="张二")])
+    video.write(folder/"raw.json", video.dump(raw))
+    video.write(folder/"review.json", video.dump(dict(corrections={"3000": "张三"},
+                insert=[dict(start=1000, end=2000, text="原话")])))
+    assert video.archive(conn, folder)["cues"] == 3
+    assert video.archive(conn, folder)["unchanged"]
+    hit, = video.search(conn, "张三", 2)
+    assert hit["url"].endswith("?t=3") and hit["preceding"] == "原话" and not hit["verified"]
+    assert "00:00:03,000" in (folder/"captions.srt").read_text()
+    assert "张三" in (folder/"transcript.txt").read_text()
+    assert video.read(folder/"raw.json") == raw
+    video.write(folder/"review.json", "{}")
+    assert video.archive(conn, folder)["cues"] == 2
+    assert not video.search(conn, "张三", 5)
+    for table in ("persons", "tenures", "claims_and_clues", "raw_sources"):
+        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+
+
+def test_video_track_and_vault_guard(tmp_path, monkeypatch):
+    video = _mods["video_archive"]
+    track = {"events": [dict(tStartMs=t, dDurationMs=1000, segs=[dict(utf8="文 字")])
+                        for t in (0, 500)] + [{"segs": [{"utf8": "\n"}]}]}
+    assert video.parse_track(track) == [dict(start=0, end=1500, text="文 字")]
+    with pytest.raises(ValueError):
+        video.video_id("https://example.org/abcdefghijk")
+    vault = tmp_path/"vault"
+    vault.mkdir()
+    alias = tmp_path/"alias"
+    alias.symlink_to(vault)
+    monkeypatch.setenv("PAP_VAULT", str(vault))
+    with pytest.raises(ValueError):
+        video.private(alias/"subdir")
+    monkeypatch.delenv("PAP_VAULT")
+    (vault/".obsidian").mkdir()
+    with pytest.raises(ValueError):
+        video.private(alias/"subdir")
+
+
+def test_video_remote_adapter_does_not_fall_back(tmp_path, monkeypatch):
+    video = _mods["video_archive"]
+    monkeypatch.setattr(video.db, "REPO_ROOT", tmp_path)
+    adapter = tmp_path / "var/config/cadre-video-remote"
+    adapter.parent.mkdir(parents=True)
+    adapter.touch()
+    vid = "abcdefghijk"
+    folder = tmp_path / vid
+    folder.mkdir()
+    def remote(cmd, **kwargs):
+        assert cmd == [str(adapter), vid] and kwargs["cwd"] == folder
+        video.write(folder/"metadata.json", video.dump({"id": vid}))
+        video.write(folder/"raw.json", video.dump({"method": "GPU", "rows": [
+            {"text": "字幕", "start": 0, "end": 2000}]}))
+    monkeypatch.setattr(video.subprocess, "run", remote)
+    assert video.prepare(folder, vid, None)["method"] == "GPU"
+    def offline(*args, **kwargs):
+        raise ConnectionError("offline")
+    monkeypatch.setattr(video.subprocess, "run", offline)
+    with pytest.raises(ConnectionError):
+        video.prepare(folder, vid, (380, 440))

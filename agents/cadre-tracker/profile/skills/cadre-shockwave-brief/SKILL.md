@@ -9,6 +9,8 @@ description: 落马震荡波扫描、上下级穿透、Obsidian 人物档案刷�
 
 ## 执行步骤
 
+解释换帅前后的人事变化时，按 [履历交叉分析](../politics-lookup/references/career-analysis.md) 比较前后班子、实际分工和留任者。仅使用可独立核验的公开材料，视频内容及其衍生线索不得进入快报或笔记。
+
 1. **震荡波紧密度扫描**：
    ```bash
    "$PAP_ROOT/.venv/bin/python" "$PAP_ROOT/agents/cadre-tracker/runtime/cli.py" shockwave --person "<姓名>" --top 20 --pretty
