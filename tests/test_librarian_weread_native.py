@@ -75,14 +75,17 @@ def test_weread_native_replay_update_reconcile_and_delete(tmp_path):
                                     accept_source=True)
         assert denied.value.code == "UNAUTHORIZED"
         retained = reconcile_weread_record(lib, "owner_a", "reader_1",
-                                           pending[0]["record_key"], 2, accept_source=False)
+                                           pending[0]["record_key"], 2, accept_source=False,
+                                           expected_pending_sha256=pending[0]["pending_sha256"])
         assert retained["content"]["printed_text"]["text"] == "Verified second passage"
         assert json.loads(lib.read_trace_evidence("owner_a", review["id"])[0])["record"]["content"] == "New source note"
 
         changed[1]["record"]["content"] = "Later source note"
         assert sync_weread_book(lib, "owner_a", "reader_1", BOOK, changed)["pending"] == 1
+        seen = pending_weread_reconciliation(lib, "owner_a")[0]
         accepted = reconcile_weread_record(lib, "owner_a", "reader_1",
-                                           pending[0]["record_key"], 3, accept_source=True)
+                                           seen["record_key"], 3, accept_source=True,
+                                           expected_pending_sha256=seen["pending_sha256"])
         assert accepted["content"]["annotation"]["text"] == "Later source note"
         assert pending_weread_reconciliation(lib, "owner_a") == []
 
@@ -155,3 +158,31 @@ def test_weread_refuses_to_retire_user_corrected_trace(tmp_path):
             sync_weread_book(lib, "owner_a", "reader_1", BOOK, _items()[:1])
         assert error.value.code == "RECONCILIATION_REQUIRED"
         assert lib.get("owner_a", "ReadingTrace", review["id"]) == corrected
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_weread_decision_requires_the_exact_pending_edit(tmp_path, accept):
+    items = _items()
+    with Library(tmp_path) as lib:
+        def sync(text):
+            items[0]["record"]["markText"] = text
+            return sync_weread_book(lib, "owner_a", "reader_1", BOOK, items)
+
+        sync("Original")
+        trace = search(lib, "owner_a", "Original")[0]
+        corrected = correct_trace(lib, "owner_a", trace["id"], 1, printed_text="Manual", reason="checked")
+        assert sync("Edit A")["pending"] == 1
+        seen, = pending_weread_reconciliation(lib, "owner_a")
+        assert sync("Edit B")["pending"] == 1
+        for token in (None, seen["pending_sha256"]):
+            with pytest.raises(LibrarianError) as exc:
+                reconcile_weread_record(lib, "owner_a", "reader_1", seen["record_key"], seen["trace_revision"],
+                                        accept_source=accept, expected_pending_sha256=token)
+            assert exc.value.code == "REVISION_CONFLICT"
+        assert lib.get("owner_a", "ReadingTrace", trace["id"]) == corrected
+        current, = pending_weread_reconciliation(lib, "owner_a")
+        assert current["pending_sha256"] != seen["pending_sha256"]
+        result = reconcile_weread_record(lib, "owner_a", "reader_1", current["record_key"], current["trace_revision"],
+                                         accept_source=accept, expected_pending_sha256=current["pending_sha256"])
+        assert result["content"]["printed_text"]["text"] == ("Edit B" if accept else "Manual")
+        assert not pending_weread_reconciliation(lib, "owner_a")

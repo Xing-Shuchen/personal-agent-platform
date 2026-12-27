@@ -92,15 +92,17 @@ def test_native_koodo_sync_replays_updates_deletes_and_reconciles_user_correctio
         conflict = sync_koodo_sqlite(lib, "owner_a", "reader_1", books, notes)
         assert conflict["pending"] == 1
         assert lib.get("owner_a", "ReadingTrace", second_trace["id"]) == corrected
-        assert pending_koodo_reconciliation(lib, "owner_a") == [
-            {"source_id": "reader_1", "note_key": "note-2", "trace_id": second_trace["id"]}]
+        pending, = pending_koodo_reconciliation(lib, "owner_a")
+        assert pending == {"source_id": "reader_1", "note_key": "note-2", "trace_id": second_trace["id"],
+                           "trace_revision": 2, "pending_sha256": pending["pending_sha256"]}
+        assert len(pending["pending_sha256"]) == 64
         assert pending_koodo_reconciliation(lib, "owner_b") == []
         with pytest.raises(LibrarianError) as denied:
             reconcile_koodo_note(lib, "owner_b", "reader_1", "note-2", 2,
                                  accept_source=False)
         assert denied.value.code == "UNAUTHORIZED"
         retained = reconcile_koodo_note(lib, "owner_a", "reader_1", "note-2", 2,
-                                        accept_source=False)
+                                        accept_source=False, expected_pending_sha256=pending["pending_sha256"])
         assert retained["revision"] == 3
         assert retained["content"]["printed_text"]["text"] == "User checked second passage"
         assert json.loads(lib.read_trace_evidence("owner_a", second_trace["id"])[0])["note"]["text"] == "Second passage revised"
@@ -109,8 +111,9 @@ def test_native_koodo_sync_replays_updates_deletes_and_reconciles_user_correctio
         with sqlite3.connect(notes) as db:
             db.execute("UPDATE notes SET text='Second passage final' WHERE key='note-2'")
         assert sync_koodo_sqlite(lib, "owner_a", "reader_1", books, notes)["pending"] == 1
+        seen, = pending_koodo_reconciliation(lib, "owner_a")
         accepted = reconcile_koodo_note(lib, "owner_a", "reader_1", "note-2", 3,
-                                        accept_source=True)
+                                        accept_source=True, expected_pending_sha256=seen["pending_sha256"])
         assert accepted["revision"] == 4
         assert accepted["content"]["printed_text"]["text"] == "Second passage final"
         assert pending_koodo_reconciliation(lib, "owner_a") == []
@@ -161,3 +164,32 @@ def test_native_koodo_source_cannot_be_reassigned_to_another_owner(tmp_path: Pat
         assert search(lib, "owner_b", "First passage") == []
         assert lib.db.execute("SELECT COUNT(*) FROM koodo_native_records "
                               "WHERE owner_id='owner_b'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_koodo_decision_rejects_a_newer_source_or_local_revision(tmp_path, accept):
+    books, notes = _source_databases(tmp_path)
+    with Library(tmp_path / "library") as lib:
+        sync_koodo_sqlite(lib, "owner_a", "reader_1", books, notes)
+        trace = search(lib, "owner_a", "First passage")[0]
+        corrected = correct_trace(lib, "owner_a", trace["id"], 1, printed_text="Manual", reason="checked")
+
+        def change(text):
+            with sqlite3.connect(notes) as db:
+                db.execute("UPDATE notes SET text=? WHERE key='note-1'", (text,))
+            assert sync_koodo_sqlite(lib, "owner_a", "reader_1", books, notes)["pending"] == 1
+            entry, = pending_koodo_reconciliation(lib, "owner_a")
+            return entry
+
+        first, second = change("Edit A"), change("Edit B")
+        assert first["pending_sha256"] != second["pending_sha256"]
+        for token, revision in ((None, 2), (first["pending_sha256"], 2), (second["pending_sha256"], 1)):
+            with pytest.raises(LibrarianError) as exc:
+                reconcile_koodo_note(lib, "owner_a", "reader_1", "note-1", revision,
+                                     accept_source=accept, expected_pending_sha256=token)
+            assert exc.value.code == "REVISION_CONFLICT"
+            assert pending_koodo_reconciliation(lib, "owner_a") == [second]
+            assert lib.get("owner_a", "ReadingTrace", trace["id"]) == corrected
+        accepted = reconcile_koodo_note(lib, "owner_a", "reader_1", "note-1", second["trace_revision"],
+                                        accept_source=accept, expected_pending_sha256=second["pending_sha256"])
+        assert accepted["content"]["printed_text"]["text"] == ("Edit B" if accept else "Manual")

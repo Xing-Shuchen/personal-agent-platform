@@ -250,18 +250,20 @@ def sync_weread_book(lib: Library, owner_id: str, source_id: str, book: dict[str
     return counts
 
 
-def pending_weread_reconciliation(lib: Library, owner_id: str) -> list[dict[str, str]]:
+def pending_weread_reconciliation(lib: Library, owner_id: str) -> list[dict[str, Any]]:
     if not owner_id:
         raise LibrarianError("VALIDATION_FAILED", "trusted owner required")
     rows = lib.db.execute(
-        "SELECT source_id,record_key,trace_id FROM weread_native_records "
-        "WHERE owner_id=? AND state='pending' ORDER BY source_id,record_key", (owner_id,))
+        "SELECT n.source_id,n.record_key,n.trace_id,n.pending_sha256,r.revision AS trace_revision "
+        "FROM weread_native_records n JOIN records r ON r.owner_id=n.owner_id AND r.id=n.trace_id "
+        "AND r.model='ReadingTrace' AND r.current=1 "
+        "WHERE n.owner_id=? AND n.state='pending' ORDER BY n.source_id,n.record_key", (owner_id,))
     return [dict(row) for row in rows]
 
 
 def reconcile_weread_record(lib: Library, owner_id: str, source_id: str,
                             record_key: str, expected_trace_revision: int, *,
-                            accept_source: bool) -> dict[str, Any]:
+                            accept_source: bool, expected_pending_sha256: str | None = None) -> dict[str, Any]:
     with lib.transaction():
         row = lib.db.execute(
             "SELECT * FROM weread_native_records WHERE owner_id=? AND source_id=? AND record_key=?",
@@ -274,6 +276,9 @@ def reconcile_weread_record(lib: Library, owner_id: str, source_id: str,
         if prior["revision"] != expected_trace_revision:
             raise LibrarianError("REVISION_CONFLICT", "trace revision changed")
         asset = json.loads(row["pending_asset"])
+        if (not expected_pending_sha256 or expected_pending_sha256 != row["pending_sha256"]
+                or asset.get("sha256") != expected_pending_sha256):
+            raise LibrarianError("REVISION_CONFLICT", "pending source edit changed or was not reviewed; refresh it")
         item = json.loads(lib._read_object(asset))
         record = item["record"]
         actual_key = f"{item['kind']}:{record['bookmarkId' if item['kind'] == 'bookmark' else 'reviewId']}"

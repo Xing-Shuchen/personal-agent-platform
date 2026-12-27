@@ -235,19 +235,21 @@ def sync_koodo_sqlite(lib: Library, owner_id: str, source_id: str,
     return counts
 
 
-def pending_koodo_reconciliation(lib: Library, owner_id: str) -> list[dict[str, str]]:
+def pending_koodo_reconciliation(lib: Library, owner_id: str) -> list[dict[str, Any]]:
     """List owner-scoped source edits held because a trace was corrected."""
     if not owner_id:
         raise LibrarianError("VALIDATION_FAILED", "trusted owner required")
     rows = lib.db.execute(
-        "SELECT source_id,note_key,trace_id FROM koodo_native_records "
-        "WHERE owner_id=? AND state='pending' ORDER BY source_id,note_key", (owner_id,))
+        "SELECT n.source_id,n.note_key,n.trace_id,n.pending_sha256,r.revision AS trace_revision "
+        "FROM koodo_native_records n JOIN records r ON r.owner_id=n.owner_id AND r.id=n.trace_id "
+        "AND r.model='ReadingTrace' AND r.current=1 "
+        "WHERE n.owner_id=? AND n.state='pending' ORDER BY n.source_id,n.note_key", (owner_id,))
     return [dict(row) for row in rows]
 
 
 def reconcile_koodo_note(lib: Library, owner_id: str, source_id: str,
                          note_key: str, expected_trace_revision: int, *,
-                         accept_source: bool) -> dict[str, Any]:
+                         accept_source: bool, expected_pending_sha256: str | None = None) -> dict[str, Any]:
     """Resolve a held source edit, explicitly replacing or retaining user text."""
     with lib.transaction():
         row = lib.db.execute(
@@ -261,6 +263,9 @@ def reconcile_koodo_note(lib: Library, owner_id: str, source_id: str,
         if prior["revision"] != expected_trace_revision:
             raise LibrarianError("REVISION_CONFLICT", "trace revision changed")
         asset = json.loads(row["pending_asset"])
+        if (not expected_pending_sha256 or expected_pending_sha256 != row["pending_sha256"]
+                or asset.get("sha256") != expected_pending_sha256):
+            raise LibrarianError("REVISION_CONFLICT", "pending source edit changed or was not reviewed; refresh it")
         payload = json.loads(lib._read_object(asset))
         note = payload["note"]
         if note["key"] != note_key or note["bookKey"] != row["book_key"]:
