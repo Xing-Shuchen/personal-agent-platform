@@ -984,6 +984,107 @@ def test_soft_forget_keeps_bronze_when_another_row_is_purged(purge_store):
     assert tuple(row) == ("tombstoned", "bronze/thoughts/items.jsonl#L1")
 
 
+def test_cli_can_upgrade_a_hidden_row_to_full_purge(purge_store, capsys):
+    layout, conn, scanner = purge_store
+    path, ids = _thoughts_for_purge(purge_store)
+    original = path.read_bytes()
+    cmd = ["--pds-root", str(layout.root), "forget", "--record-id", ids[1]]
+    assert rt.cli.main(cmd) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "tombstoned"
+    assert path.read_bytes() == original
+    assert rt.cli.main([*cmd, "--purge-bronze"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "purged" and result["bronze_purged"] == 1
+    assert not conn.execute("SELECT 1 FROM records WHERE record_id=?", (ids[1],)).fetchone()
+    assert b"second" not in path.read_bytes()
+    assert rt.cli.main([*cmd, "--purge-bronze"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "not_matched"
+    path.write_bytes(original)
+    assert rt.ingestors.ingest_thoughts_jsonl(layout, conn, scanner)["inserted"] == 0
+
+
+@pytest.mark.parametrize("purge", [False, True])
+def test_forget_resumes_snapshot_after_restart_without_selecting_new_rows(purge_store, monkeypatch, purge):
+    layout, conn, scanner = purge_store
+    path, ids = _thoughts_for_purge(purge_store)
+    kwargs = {"domain": "goal_thought", "purge_bronze": purge}
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise OSError("snapshot unavailable")
+        patch.setattr(rt.snapshot, "compile_panorama_snapshot", fail)
+        with pytest.raises(OSError, match="snapshot unavailable"):
+            rt.lifecycle.forget_records(layout, conn, **kwargs)
+    assert not conn.in_transaction
+    assert not conn.execute("SELECT 1 FROM records WHERE status='active'").fetchone()
+    if purge:
+        assert path.read_bytes() == b""
+    with path.open("a") as out:
+        out.write('{"native_id":"late","text":"arrived after commit","occurred_at":"2026-01-04T12:00:00+08:00"}\n')
+    _, reopened = rt.db.initialize(layout.root)
+    try:
+        assert rt.ingestors.ingest_thoughts_jsonl(layout, reopened, scanner)["inserted"] == 1
+        retried = rt.lifecycle.forget_records(layout, reopened, **kwargs)
+        assert retried["resumed"] and retried["snapshot_recompiled"] and retried["matched"] == len(ids)
+        assert layout.snapshot_md.is_file()
+        assert reopened.execute("SELECT source_native_id FROM records WHERE status='active'").fetchone()[0] == "late"
+        assert b"arrived after commit" in path.read_bytes()
+        assert not reopened.execute("SELECT 1 FROM forget_maintenance").fetchone()
+    finally:
+        reopened.close()
+
+
+def test_completed_erasure_retries_blocked_vacuum_without_rewriting_the_source(purge_store):
+    layout, conn, _ = purge_store
+    path, ids = _thoughts_for_purge(purge_store)
+
+    def deny_vacuum(action, name, *args):
+        # VACUUM uses an anonymous attached database. Permit the named Gold and guard files.
+        if action == sqlite3.SQLITE_ATTACH and name == "":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(deny_vacuum)
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
+    finally:
+        conn.set_authorizer(None)
+    assert conn.execute("SELECT vacuum_pending FROM forget_maintenance").fetchone()[0] == 1
+    before = path.read_bytes()
+    assert b"first" not in before
+    result = rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
+    assert result["resumed"] and result["bronze_purged"] == 1
+    assert path.read_bytes() == before
+    assert not conn.execute("SELECT 1 FROM forget_maintenance").fetchone()
+
+
+def test_forget_retries_failed_upgrade_without_unhiding_the_row(purge_store, monkeypatch):
+    layout, conn, _ = purge_store
+    path, ids = _thoughts_for_purge(purge_store)
+    rt.lifecycle.forget_records(layout, conn, record_id=ids[0])
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise OSError("offline")
+        patch.setattr(rt.lifecycle.bronze, "replace_source", fail)
+        with pytest.raises(OSError, match="offline"):
+            rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
+    assert b"first" in path.read_bytes()
+    assert conn.execute("SELECT status FROM records WHERE record_id=?", (ids[0],)).fetchone()[0] == "tombstoned"
+    assert rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)["bronze_purged"] == 1
+    assert b"first" not in path.read_bytes()
+
+
+def test_purge_refuses_an_external_source_and_reports_it_to_cli(purge_store, capsys):
+    layout, conn, _ = purge_store
+    _, ids = _thoughts_for_purge(purge_store)
+    conn.execute("UPDATE records SET source_raw_ref='external/archive#L1' WHERE record_id=?", (ids[0],))
+    conn.commit()
+    assert rt.cli.main(["--pds-root", str(layout.root), "forget", "--record-id", ids[0], "--purge-bronze"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "error" and "source" in report["error"]
+    assert conn.execute("SELECT status FROM records WHERE record_id=?", (ids[0],)).fetchone()[0] == "active"
+
+
 def test_lifecycle_forget_purge_export_citations_and_cli(tmp_path: Path):
     layout, conn, vault = _seed_full_scenario(tmp_path)
     try:

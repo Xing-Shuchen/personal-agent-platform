@@ -229,6 +229,9 @@ def cmd_forget(args: argparse.Namespace) -> int:
             purge_bronze=args.purge_bronze,
             vault=vault,
         )
+    except Exception as exc:
+        _print_json({"status": "error", "error": str(exc), "error_type": type(exc).__name__}, pretty=args.pretty)
+        return 1
     finally:
         conn.close()
     _print_json(res, pretty=args.pretty)

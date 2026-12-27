@@ -240,7 +240,9 @@ def _edit_file(path: Path, rel: str, rows: list[sqlite3.Row], targets: set[str])
 def plan_purge(root: Path, conn: sqlite3.Connection, targets: dict[str, str]) -> list[FileEdit]:
     """Preflight the entire request, including references outside the selection."""
     root = root.resolve()
-    files = {ref.partition("#")[0] for ref in targets.values() if ref.startswith("bronze/")}
+    if any(not ref.startswith("bronze/") for ref in targets.values()):
+        raise ValueError("cannot purge a source outside the managed Bronze directory")
+    files = {ref.partition("#")[0] for ref in targets.values()}
     edits = []
     ids = set(targets)
     for rel in sorted(files):

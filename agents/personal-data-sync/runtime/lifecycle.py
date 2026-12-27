@@ -4,6 +4,7 @@ and mandatory citation verification (SPEC v0.11 §5.3, §6.8, §7.2).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -49,7 +50,8 @@ def forget_records(
     if conn.in_transaction:
         raise ValueError("Finish pending writes before forgetting records")
 
-    where = ["status != 'tombstoned'"]
+    # A hidden record is still eligible for physical erasure.
+    where = [] if purge_bronze else ["status != 'tombstoned'"]
     params: list[Any] = []
     if record_id:
         where.append("record_id = ?")
@@ -61,6 +63,29 @@ def forget_records(
         where.append("logical_date < ?")
         params.append(before)
 
+    key = hashlib.sha256(json.dumps([record_id, domain, before, purge_bronze]).encode()).hexdigest()
+    job = _commit_forget(layout, conn, where, params, key, purge_bronze)
+    if job is None:
+        return {"status": "not_matched", "matched": 0, "tombstoned": 0, "bronze_purged": 0}
+    if job["vacuum_pending"]:
+        conn.execute("VACUUM")
+        with conn:
+            conn.execute("UPDATE forget_maintenance SET vacuum_pending=0 WHERE id=?", (job["id"],))
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        snap = snapshot.compile_panorama_snapshot(layout, conn, vault=vault)
+        conn.execute("DELETE FROM forget_maintenance WHERE id=?", (job["id"],))
+    return {
+        "status": "purged" if purge_bronze else "tombstoned",
+        "matched": job["matched"], "tombstoned": job["matched"], "bronze_purged": job["bronze_purged"],
+        "resumed": job["resumed"], "snapshot_recompiled": True, "snapshot_compile_ms": snap["compile_ms"],
+    }
+
+
+def _commit_forget(
+    layout: db.PDSLayout, conn: sqlite3.Connection, where: list[str], params: list[Any],
+    key: str, purge_bronze: bool,
+) -> dict[str, Any] | None:
     # Hold the write lock from selection through compaction. A concurrent purge
     # must see the survivors' new anchors before it can plan its own edits.
     has_search = layout.search_db.is_file()
@@ -74,12 +99,17 @@ def forget_records(
 
         with conn, ExitStack() as undo:
             conn.execute("BEGIN IMMEDIATE")
+            # A retry must finish the original batch, not erase new arrivals
+            # that now happen to match the same domain or date range.
+            pending = conn.execute("SELECT * FROM forget_maintenance WHERE request_key=?", (key,)).fetchone()
+            if pending:
+                return {**dict(pending), "resumed": True}
             rows = conn.execute(
                 "SELECT record_id, dedup_key, source_raw_ref FROM records WHERE " + " AND ".join(where),
                 params,
             ).fetchall()
             if not rows:
-                return {"matched": 0, "tombstoned": 0, "bronze_purged": 0}
+                return None
 
             targets = {r["record_id"]: r["source_raw_ref"] for r in rows}
             # Domain purges and rebases can each exceed SQLite's variable limit.
@@ -129,24 +159,16 @@ def forget_records(
                     f"UPDATE records SET status='tombstoned' WHERE record_id IN ({selected})", {"ids": ids},
                 )
 
+            job = {"request_key": key, "matched": len(rows), "bronze_purged": len(rows) if purge_bronze else 0,
+                   "vacuum_pending": int(purge_bronze), "resumed": False}
+            job["id"] = conn.execute(
+                "INSERT INTO forget_maintenance (request_key,matched,bronze_purged,vacuum_pending) "
+                "VALUES (:request_key,:matched,:bronze_purged,:vacuum_pending)", job,
+            ).lastrowid
             # Keep file undo actions armed until all three databases commit.
             conn.commit()
             undo.pop_all()
-
-    bronze_purged = 0
-    if purge_bronze:
-        bronze_purged = sum(ref.startswith("bronze/") for ref in targets.values())
-        conn.execute("VACUUM")
-
-    # Recompile PANORAMA_SNAPSHOT.md immediately
-    snap = snapshot.compile_panorama_snapshot(layout, conn, vault=vault)
-    return {
-        "matched": len(rows),
-        "tombstoned": len(rows),
-        "bronze_purged": bronze_purged,
-        "snapshot_recompiled": True,
-        "snapshot_compile_ms": snap["compile_ms"],
-    }
+            return job
 
 
 def promote_observation(

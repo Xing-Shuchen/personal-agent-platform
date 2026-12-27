@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import tempfile
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -573,7 +575,13 @@ def compile_panorama_snapshot(
         folded = True
 
     layout.snapshot_md.parent.mkdir(parents=True, exist_ok=True)
-    layout.snapshot_md.write_text(markdown, encoding="utf-8")
+    fd, staged = tempfile.mkstemp(dir=layout.snapshot_md.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(markdown)
+        os.replace(staged, layout.snapshot_md)
+    finally:
+        Path(staged).unlink(missing_ok=True)
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
     return {
         "snapshot_path": str(layout.snapshot_md),
