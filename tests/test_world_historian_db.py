@@ -9,6 +9,8 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from conftest import load_runtime_db
 
 REPO = Path(__file__).resolve().parents[1]
@@ -250,3 +252,42 @@ def test_runtime_state_is_gitignored():
               if "/runtime/follow-" in path or "/runtime/reflect-" in path
               or path.endswith((".sqlite", ".sqlite-wal", ".sqlite-shm"))]
     assert leaked == []
+
+
+def test_partial_claim_replay_preserves_review_and_supersession_and_allows_explicit_clear(tmp_path, monkeypatch):
+    conn, db = fresh_conn(tmp_path)
+    refs = db.store_bundle(conn, base_bundle())["refs"]
+    claim = {"id": refs["c1"], "event_ref": refs["e1"], "source_ref": refs["s1"],
+             "statement": "Example changed."}
+    correction = dict(claim, id="replacement", statement="A correction")
+    db.store_bundle(conn, {"claims": [correction, dict(
+        claim, confidence=0.95, status="superseded", superseded_by="replacement",
+    )]})
+    def read():
+        return dict(conn.execute("SELECT * FROM claims WHERE id=?", (claim["id"],)).fetchone())
+    reviewed = read()
+    monkeypatch.setattr(db, "_now", lambda: "2031-03-01T00:00:00Z")
+    for replay in (claim, dict(claim, confidence=0.95)):
+        db.store_bundle(conn, {"claims": [replay]})
+        assert read() == reviewed
+    db.store_bundle(conn, {"claims": [dict(claim, superseded_by=None, status="confirmed")]})
+    changed = read()
+    assert changed["superseded_by"] is None and changed["status"] == "confirmed"
+    assert changed["confidence"] == 0.95 and changed["updated_at"] != reviewed["updated_at"]
+    db.store_bundle(conn, {"claims": [dict(claim, confidence=0.0)]})
+    assert read()["confidence"] == 0 and read()["status"] == "confirmed"
+
+
+@pytest.mark.parametrize("bad", [
+    {"confidence": None}, {"status": None}, {"superseded_by": ""},
+    {"statement": "Changed in place"}, {"source_ref": "another_id"}, {"event_ref": "other_event"},
+])
+def test_claim_replay_rejects_invalid_clear_or_identity_change_atomically(tmp_path, bad):
+    conn, db = fresh_conn(tmp_path)
+    refs = db.store_bundle(conn, base_bundle())["refs"]
+    claim = {"id": refs["c1"], "event_ref": refs["e1"], "source_ref": refs["s1"],
+             "statement": "Example changed."}
+    before = dict(conn.execute("SELECT * FROM claims").fetchone())
+    with pytest.raises(db.ChronicleError):
+        db.store_bundle(conn, {"claims": [dict(claim, status="confirmed"), dict(claim, **bad)]})
+    assert dict(conn.execute("SELECT * FROM claims").fetchone()) == before

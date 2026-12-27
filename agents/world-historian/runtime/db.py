@@ -524,19 +524,41 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
             source_id = resolve(_required(item, "source_ref", "claim"), "claim.source_ref")
             identifier = str(item.get("id") or _stable("clm", event_id, source_id, statement))
             remember(item, identifier)
-            superseded = item.get("superseded_by")
+            existing_claim = conn.execute("SELECT * FROM claims WHERE id = ?", (identifier,)).fetchone()
+            if existing_claim and (event_id, source_id, statement) != (
+                existing_claim["event_id"], existing_claim["source_id"], existing_claim["statement"],
+            ):
+                raise ChronicleError("A claim ID cannot change its event, source or statement. Insert a new claim.")
+
+            # Defaults apply only to new assertions. Null clears a nullable
+            # relation, but cannot reset required review data to defaults.
+            def claim_value(key: str, default: Any) -> Any:
+                if key in item:
+                    return _required(item, key, "claim")
+                return existing_claim[key] if existing_claim else default
+
+            asserted_at = claim_value("asserted_at", now)
+            confidence = _confidence(claim_value("confidence", 0.5), "claim.confidence")
+            status = claim_value("status", "active")
+            superseded = existing_claim["superseded_by"] if existing_claim else None
+            if "superseded_by" in item:
+                ref = item["superseded_by"]
+                superseded = resolve(ref, "claim.superseded_by") if ref is not None else None
             conn.execute(
                 """INSERT INTO claims
                    (id, event_id, source_id, statement, asserted_at, confidence, status,
                     superseded_by, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
-                     confidence=excluded.confidence, status=excluded.status,
-                     superseded_by=excluded.superseded_by, updated_at=excluded.updated_at""",
-                (identifier, event_id, source_id, statement, item.get("asserted_at", now),
-                 _confidence(item.get("confidence"), "claim.confidence"),
-                 item.get("status", "active"),
-                 resolve(superseded, "claim.superseded_by") if superseded else None, now, now),
+                     asserted_at=excluded.asserted_at, confidence=excluded.confidence,
+                     status=excluded.status, superseded_by=excluded.superseded_by,
+                     updated_at=excluded.updated_at
+                   WHERE claims.asserted_at IS NOT excluded.asserted_at
+                      OR claims.confidence IS NOT excluded.confidence
+                      OR claims.status IS NOT excluded.status
+                      OR claims.superseded_by IS NOT excluded.superseded_by""",
+                (identifier, event_id, source_id, statement, asserted_at,
+                 confidence, status, superseded, now, now),
             )
             counts["claims"] = counts.get("claims", 0) + 1
             affected_events.add(event_id)

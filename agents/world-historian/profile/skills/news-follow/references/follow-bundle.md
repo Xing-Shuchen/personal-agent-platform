@@ -13,7 +13,12 @@ one or more existing threads through `thread_refs`.
 
 To revise a report, upsert the old claim ID with `status: superseded` or
 `disputed` and, when known, `superseded_by`; insert the new claim separately.
-Never replace the old statement. To close an investigation question, include a
+A claim ID retains its original statement, event and source. Replaying the
+same evidence preserves omitted review fields. Set `superseded_by` to JSON
+`null` to clear the link explicitly. Required fields such as `confidence`
+and `status` cannot be cleared.
+
+To close an investigation question, include a
 top-level `questions` item with `thread_ref`, the same `question`,
 `status: answered`, and `answer_event_ref`.
 
