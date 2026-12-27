@@ -48,3 +48,43 @@ jobs:
 
       - name: Release hygiene gate
         run: python scripts/check_release.py
+
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '>=22.22.2 <23'
+          cache: npm
+          cache-dependency-path: |
+            agent-office-floor/package-lock.json
+            obsidian/world-historian-dashboard/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: OpenClaw plugin contracts
+        run: node --test agents/cadre-tracker/openclaw-plugin/test.mjs agents/librarian/openclaw-plugin/test.mjs
+
+      - name: Office type checks, contracts and production build
+        working-directory: agent-office-floor
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Check and build the Obsidian plugin
+        working-directory: obsidian/world-historian-dashboard
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+          npm run build
+          git diff --exit-code -- main.js
+
+      - name: Load dashboard source and bundle with a synthetic Chronicle
+        run: python scripts/smoke_world_dashboard.py

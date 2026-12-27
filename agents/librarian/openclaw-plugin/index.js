@@ -758,7 +758,7 @@ export default {
           await setPhysicalProcessingHold(config, ownerId, instruction === "hold", event.messageId);
           api.logger.info(`Librarian physical processing ${instruction === "hold" ? "held" : "resumed"}`);
           if (instruction === "hold") clearTimeout(intakeTimer);
-          else void startWorker(config, ownerId, "physical", api.logger);
+          else await startWorker(config, ownerId, "physical", api.logger);
         }
         if (discard && event.messageId) {
           const receipt = await runDiscardBridge(config, { owner_id: ownerId,

@@ -122,6 +122,11 @@ test("trusted hold instruction prevents physical worker recovery until resume", 
     await hooks.get("message_received")({ senderId: "person", messageId: "resume-1",
       content: "可以开始了" }, ctx);
     assert.equal(await physicalProcessingHeld(local, "owner_fixture"), false);
+    const folder = join(dir, "worker-launch-status");
+    const files = await readdir(folder);
+    assert.equal(files.length, 1);
+    const result = JSON.parse(await readFile(join(folder, files[0]), "utf8"));
+    assert.equal(result.state, "spawned");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
