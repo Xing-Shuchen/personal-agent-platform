@@ -32,3 +32,42 @@ test('observer keeps 100+ sessions across pages and prefers the newer overlappin
   assert.equal(store.snapshot().connection.state, 'degraded');
   observer.stop();
 });
+
+
+test('each absence needs two complete lists and a returning session starts over', async () => {
+  const store = new FloorStore('e');
+  const observer = new GatewayObserver({ gatewayId: 'g', gatewayUrl: 'ws://127.0.0.1:1', selectedAgentIds: ['a'] }, store);
+  const internal = observer as unknown as {
+    client: { connected: boolean; stop(): void };
+    scan(first: unknown): Promise<void>;
+    queueScan(): void;
+    requestRead(): Promise<never>;
+  };
+  internal.client = { connected: true, stop() {} };
+  internal.queueScan = () => {};
+  internal.requestRead = async () => { throw new Error('incomplete'); };
+  let clock = 0;
+  const scan = (keys: string[], hasMore = false) => internal.scan({ hasMore, nextOffset: 100,
+    sessions: keys.map(key => ({ key, agentId: 'a', sessionId: key, activeRunIds: ['r'], snapshotAt: ++clock })) });
+  const get = (key: string) => store.snapshot().agents[floorId('g', 'a', key)];
+  try {
+    await scan(['x', 'y', 'z']);
+    await scan(['y', 'z']);
+    assert.equal(get('x').freshness, 'stale');
+    assert.equal(get('x').work.activeRunIds, null);
+    await scan(['z'], true);
+    assert.ok(get('x'));
+    assert.equal(get('y').freshness, 'fresh');
+    await scan(['z']);
+    assert.equal(get('x'), undefined);
+    assert.equal(get('y').freshness, 'stale');
+    assert.equal(store.snapshot().connection.state, 'live');
+    await scan(['y']);
+    assert.equal(get('y').freshness, 'fresh');
+    await scan([]);
+    assert.equal(get('z'), undefined);
+    assert.ok(get('y'));
+    await scan([]);
+    assert.deepEqual(store.snapshot().agents, {});
+  } finally { observer.stop(); }
+});

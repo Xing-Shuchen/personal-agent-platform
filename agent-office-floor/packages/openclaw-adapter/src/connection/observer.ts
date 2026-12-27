@@ -42,7 +42,7 @@ export class GatewayObserver {
   private messageSubscriptionsAgain = false;
   private messageSubscriptionUnsupported = false;
   private subscribed = false;
-  private seenOnce = new Set<string>();
+  private absentOnce = new Set<string>();
   private rowClocks = new Map<string, RowClock>();
   private rowOrder = 0;
   private runSequences = new Map<string, { id: string; sessionId: string; seq: number }>();
@@ -114,6 +114,7 @@ export class GatewayObserver {
         this.messageSubscriptionsAgain = false;
         this.messageSubscriptionUnsupported = false;
         this.rowClocks.clear(); this.rowOrder = 0;
+        this.absentOnce.clear();
         this.runSequences.clear();
         this.chatSequences.clear();
         this.toolSequences.clear();
@@ -477,7 +478,8 @@ export class GatewayObserver {
         list.push(page); pages++;
       }
       if (epoch !== this.connectionEpoch || this.stopped) return;
-      if (page.hasMore || list.some(p => !Array.isArray(p.sessions))) throw new Error('incomplete session scan');
+      if (page.hasMore || list.some(p => !Array.isArray(p.sessions) ||
+        p.sessions.some(item => !row(item) || !item.key))) throw new Error('incomplete session scan');
       const selected = new Set(this.config.selectedAgentIds);
       const agents = new Map<string, FloorAgent>();
       const entriesById = new Map<string, { agent: FloorAgent; row: SessionRow; heldNewer: boolean }>();
@@ -534,11 +536,13 @@ export class GatewayObserver {
         if (!entry || entry.agent.session.sessionId !== terminal.sessionId) terminal.absentScans = 0;
       }
       for (const agent of linkSessionRelations([...entriesById.values()])) agents.set(agent.id, agent);
-      // Two complete scans must agree on ordinary absence before deletion.
-      const ids = new Set(agents.keys());
-      const deleteConfirmed = [...Object.keys(this.store.snapshot().agents)].every(id => ids.has(id) || !this.seenOnce.has(id));
-      this.store.replaceAgents([...agents.values()], deleteConfirmed);
-      const uncertainRows = Object.values(this.store.snapshot().agents).some(agent => agent.freshness === 'stale') ||
+      // Count absence only after every page has arrived. A different session's
+      // first absence cannot veto a confirmed removal.
+      const pending = new Set(Object.keys(this.store.snapshot().agents)
+        .filter(id => !agents.has(id) && !this.absentOnce.has(id)));
+      this.store.replaceAgents([...agents.values()], true, pending);
+      this.absentOnce = pending;
+      const uncertainRows = [...agents.values()].some(agent => agent.freshness === 'stale') ||
         (this.bootstrapping && this.bootstrapDirty);
       for (const id of this.rowClocks.keys()) if (!this.store.snapshot().agents[id]) this.rowClocks.delete(id);
       for (const [runId, sequence] of this.runSequences) {
@@ -550,7 +554,6 @@ export class GatewayObserver {
         const agent = this.store.snapshot().agents[id];
         if (!agent || agent.session.sessionId !== operation.sessionId) this.compactions.delete(id);
       }
-      this.seenOnce = ids;
       this.store.setCapability('sessionList', 'available');
       this.store.setCapability('runEvents', 'partial');
       this.store.setCapability('blockingInput', 'forbidden');
@@ -563,7 +566,7 @@ export class GatewayObserver {
       // Session subscriptions can take many quota slots. Do not make their tail
       // postpone the next authoritative roster scan.
       this.scheduleMessageSubscriptions(Object.values(this.store.snapshot().agents), epoch);
-      if (this.invalidatedAt === null) this.queueScan(uncertainRows ? 250 : this.subscribed ? 30000 :
+      if (this.invalidatedAt === null) this.queueScan(uncertainRows || pending.size ? 250 : this.subscribed ? 30000 :
         !this.visibleViewer ? 15000 : anyActive ? 2000 : 5000);
     } catch (error) {
       if (epoch !== this.connectionEpoch || this.stopped) return;

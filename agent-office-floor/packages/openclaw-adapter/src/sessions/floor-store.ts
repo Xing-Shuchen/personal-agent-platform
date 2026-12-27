@@ -54,7 +54,7 @@ export class FloorStore {
       agents, handoffs: [] };
     this.publish({ type: 'snapshot', state }, state);
   }
-  replaceAgents(agents: readonly FloorAgent[], confirmed: boolean): void {
+  replaceAgents(agents: readonly FloorAgent[], confirmed: boolean, pendingAbsence?: ReadonlySet<string>): void {
     const old = this.state;
     const nextAgents = { ...old.agents } as Record<string, FloorAgent>;
     const upserts: FloorAgent[] = [];
@@ -68,6 +68,13 @@ export class FloorStore {
     }
     const removeIds: string[] = [];
     if (confirmed) for (const id of Object.keys(nextAgents)) if (!seen.has(id)) {
+      if (pendingAbsence?.has(id)) {
+        const held = { ...uncertainAgent(nextAgents[id]),
+          relation: { parentId: null, childIds: null, runningVisibleChildren: null } };
+        nextAgents[id] = held;
+        upserts.push(held);
+        continue;
+      }
       delete nextAgents[id];
       removeIds.push(id);
     }
