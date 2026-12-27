@@ -116,6 +116,15 @@ def _jitter_minutes(seed: str, job_key: str, slot: datetime) -> int:
     return value % (JITTER_MAX_MINUTES * 2 + 1) - JITTER_MAX_MINUTES
 
 
+def _tracking_attributes(spec: AgentSpec, job: ProactiveJob) -> dict[str, Any]:
+    """The interaction mode and the tracked item's priority are independent."""
+    attrs = {"tracking_class": spec.proactive_class, "target_interval_s": _target_interval_seconds(job.schedule)}
+    priority = job.args.get("priority")
+    if priority in ("urgent", "high", "normal", "low", "background"):
+        attrs["priority"] = priority
+    return attrs
+
+
 def _target_interval_seconds(schedule: str) -> int | None:
     """Expose declared cadence when the repository's schedule syntax states it."""
     match = re.fullmatch(r"every\s+(\d+)\s*([mhd])", schedule.strip(), re.I)
@@ -324,8 +333,7 @@ def due_jobs(
                         }, agent={"id": spec.name}, attributes={
                             "scheduled_for": slot.isoformat(), "due_at": now.isoformat(),
                             "schedule_lag_ms": max(0, (now - slot).total_seconds() * 1000),
-                            "tracking_class": spec.proactive_class,
-                            "target_interval_s": _target_interval_seconds(job.schedule),
+                            **_tracking_attributes(spec, job),
                         })
                         job_state[key] = entry
                         _reserve_slot(latest, entry, now)
@@ -691,7 +699,8 @@ def _dispatch_due_job(
         return TickResult(due.key, due.slot.isoformat(timespec="minutes"), None, "claim-lost")
     dispatched_at = _now()
     _observe("pap.schedule.dispatched", job={"id": due.key}, agent={"id": due.spec.name},
-                 attributes={"scheduled_for": due.slot.isoformat(), "dispatched_at": dispatched_at.isoformat(), "jitter_minutes": due.jitter_minutes, "tracking_class": due.spec.proactive_class, "target_interval_s": _target_interval_seconds(due.job.schedule)})
+             attributes={"scheduled_for": due.slot.isoformat(), "dispatched_at": dispatched_at.isoformat(),
+                         "jitter_minutes": due.jitter_minutes, **_tracking_attributes(due.spec, due.job)})
     result = invoke(
         root=root, run_log=run_log, command_runner=command_runner,
         **job_invocation(

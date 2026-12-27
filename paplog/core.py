@@ -5,6 +5,7 @@ runtime integration can never turn observability into a deployment dependency.
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import os
@@ -157,6 +158,28 @@ def _ts_seconds(value: Any) -> float:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
     except (ValueError, TypeError):
         return 0.0
+
+
+def _schedule_slot(event: Mapping[str, Any]) -> tuple[str, str]:
+    """Normalize historical short job names and equivalent UTC offsets."""
+    attrs = event.get("attributes", {})
+    job = str(event.get("job", {}).get("id") or attrs.get("job_id") or "").strip()
+    agent = event.get("agent", {}).get("id")
+    if job and agent and "/" not in job:
+        job = f"{agent}/{job}"
+    try:
+        slot = datetime.fromisoformat(str(attrs.get("scheduled_for")).replace("Z", "+00:00"))
+        if job and slot.tzinfo:
+            return job, slot.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        pass
+    # Older events without a slot can contribute cadence, but never cancel
+    # a due event belonging to another slot.
+    return job, "event:" + event["event_id"]
+
+
+def _dispatch_time(event: Mapping[str, Any]) -> float:
+    return _ts_seconds(event.get("attributes", {}).get("dispatched_at") or event["timestamp"])
 
 
 def redact(value: Any, *, mode: str | None = None, key: str = "") -> Any:
@@ -490,21 +513,30 @@ class Ledger:
     def scheduler_health(self) -> dict[str, Any]:
         """Derive scheduler health entirely from immutable canonical events."""
         events = self.query(event="pap.*")
-        due = [event for event in events if event["event_name"] == "pap.schedule.due"]
-        dispatched = [event for event in events if event["event_name"] == "pap.schedule.dispatched"]
+        due, first = {}, {}
+        attempts = 0
+        for event in events:
+            if event["event_name"] == "pap.schedule.due":
+                due.setdefault(_schedule_slot(event), event)
+            elif event["event_name"] == "pap.schedule.dispatched":
+                attempts += 1
+                key = _schedule_slot(event)
+                if key not in first or _dispatch_time(event) < _dispatch_time(first[key]):
+                    first[key] = event
+        missed = Counter(job for job, slot in due.keys() - first.keys() if not slot.startswith("event:"))
+        delays = [max(0, round((_dispatch_time(first[key]) - _ts_seconds(key[1])) * 1000))
+                  for key in due.keys() & first.keys()]
         started = [event for event in events if event["event_name"] == "pap.run.started"]
         runs = [event for event in events if event["event_name"] in {"pap.run.completed", "pap.run.failed", "pap.operation.abandoned"}]
-        lag = [float(event.get("attributes", {}).get("schedule_lag_ms")) for event in due if isinstance(event.get("attributes", {}).get("schedule_lag_ms"), (int, float))]
+        lag = [float(event.get("attributes", {}).get("schedule_lag_ms")) for event in due.values() if isinstance(event.get("attributes", {}).get("schedule_lag_ms"), (int, float))]
         queue = [float(event.get("attributes", {}).get("queue_delay_ms")) for event in started if isinstance(event.get("attributes", {}).get("queue_delay_ms"), (int, float))]
         duration = [float(event.get("duration_ms")) for event in runs if isinstance(event.get("duration_ms"), (int, float))]
         by_class: dict[str, list[tuple[float, str]]] = {}
-        for event in dispatched:
+        for (job, _), event in first.items():
             attrs = event.get("attributes", {})
-            klass = attrs.get("tracking_class")
-            job = event.get("job", {}).get("id")
-            if not isinstance(klass, str) or not isinstance(job, str):
-                continue
-            by_class.setdefault(klass, []).append((_ts_seconds(event["timestamp"]), job))
+            klass = attrs.get("priority") or attrs.get("tracking_class")
+            if isinstance(klass, str) and job:
+                by_class.setdefault(klass, []).append((_dispatch_time(event), job))
         cadence: dict[str, float | None] = {}
         for klass, entries in by_class.items():
             per_job: dict[str, list[float]] = {}
@@ -515,7 +547,7 @@ class Ledger:
         # PAP's configured vocabulary is ordinal: urgent/high must not have a
         # longer observed interval than normal/low. Unknown classes stay visible
         # but are never assigned an invented priority.
-        rank = {"urgent": 0, "high": 1, "normal": 2, "low": 3}
+        rank = {"urgent": 0, "high": 1, "normal": 2, "low": 3, "background": 4}
         known = [(rank[name], name, value) for name, value in cadence.items() if name in rank and value is not None]
         for priority, name, interval in known:
             for lower_priority, lower_name, lower_interval in known:
@@ -523,7 +555,20 @@ class Ledger:
                     inversions.append({"higher_class": name, "higher_interval_s": interval, "lower_class": lower_name, "lower_interval_s": lower_interval})
         abandoned = {event.get("execution", {}).get("run_id") or event.get("event_id")
                      for event in runs if event["event_name"] == "pap.operation.abandoned"}
-        return {"scheduled_runs": len(due), "dispatched_runs": len(dispatched), "completed_runs": sum(e["event_name"] == "pap.run.completed" for e in runs), "failed_runs": sum(e["event_name"] == "pap.run.failed" for e in runs), "abandoned_runs": len(abandoned), "missed_runs": max(0, len(due) - len(dispatched)), "late_runs": sum(value > 0 for value in lag), "median_schedule_lag_ms": statistics.median(lag) if lag else None, "median_queue_delay_ms": statistics.median(queue) if queue else None, "median_execution_duration_ms": statistics.median(duration) if duration else None, "observed_cadence_s": cadence, "frequency_inversions": inversions}
+        return {
+            "scheduled_runs": len(due), "dispatched_runs": len(first),
+            "dispatch_attempts": attempts, "retry_attempts": attempts - len(first),
+            "completed_runs": sum(e["event_name"] == "pap.run.completed" for e in runs),
+            "failed_runs": sum(e["event_name"] == "pap.run.failed" for e in runs),
+            "abandoned_runs": len(abandoned), "missed_runs": sum(missed.values()),
+            "missed_by_job": dict(sorted(missed.items())),
+            "late_runs": sum(value > 0 for value in lag),
+            "median_first_dispatch_delay_ms": statistics.median(delays) if delays else None,
+            "median_schedule_lag_ms": statistics.median(lag) if lag else None,
+            "median_queue_delay_ms": statistics.median(queue) if queue else None,
+            "median_execution_duration_ms": statistics.median(duration) if duration else None,
+            "observed_cadence_s": cadence, "frequency_inversions": inversions,
+        }
 
     def abandon_stale(self, older_than_seconds: int = 3600) -> int:
         cutoff = int((time.time() - older_than_seconds) * 1_000_000)

@@ -521,3 +521,43 @@ def test_child_operation_inherits_traceparent_then_parents_its_own_actions(tmp_p
     events = observe.get_ledger().query(event="sample.child")
     assert {row["trace"]["parent_span_id"] for row in events} == {parent_id}
     assert {row["phase"] for row in events} == {"started", "completed"}
+
+
+def test_scheduler_health_matches_distinct_slots_and_counts_retries_separately(tmp_path):
+    ledger = Ledger(tmp_path)
+    def emit(kind, job, slot, **kw):
+        ledger.emit({"event_name": "pap.schedule." + kind, "agent": {"id": "a"}, "job": {"id": job},
+                     "attributes": {"scheduled_for": slot, "tracking_class": "ambient", **kw}})
+    slot = "2026-12-01T10:00:00Z"
+    emit("due", "first", slot)
+    emit("due", "a/first", slot)
+    emit("due", "a/second", slot)
+    emit("due", "a/first", "2026-12-01T11:00:00Z")
+    emit("dispatched", "a/first", slot, dispatched_at="2026-12-01T10:05:00Z", priority="high")
+    emit("dispatched", "a/first", "2026-12-01T18:00:00+08:00",
+         dispatched_at="2026-12-01T10:00:03Z", priority="high")
+    emit("dispatched", "a/third", slot, dispatched_at="2026-12-01T10:00:09Z", priority="low")
+    result = ledger.scheduler_health()
+    assert result["scheduled_runs"] == 3 and result["dispatched_runs"] == 2
+    assert result["dispatch_attempts"] == 3 and result["retry_attempts"] == 1
+    assert result["missed_runs"] == 2 and result["missed_by_job"] == {"a/first": 1, "a/second": 1}
+    assert result["median_first_dispatch_delay_ms"] == 3000
+    assert result["observed_cadence_s"]["high"] is None
+
+
+def test_scheduler_health_uses_job_priority_separately_from_mode(tmp_path):
+    from types import SimpleNamespace
+    from pap.scheduler import _tracking_attributes
+
+    ledger = Ledger(tmp_path)
+    for priority, minutes in (("high", 20), ("background", 2)):
+        attrs = _tracking_attributes(SimpleNamespace(proactive_class="ambient"),
+                                     SimpleNamespace(args={"priority": priority}, schedule="* * * * *"))
+        assert attrs["tracking_class"] == "ambient" and attrs["priority"] == priority
+        for n in (0, minutes):
+            slot = f"2026-12-01T10:{n:02d}:00Z"
+            ledger.emit({"event_name": "pap.schedule.dispatched", "job": {"id": f"a/{priority}"},
+                         "attributes": {**attrs, "scheduled_for": slot, "dispatched_at": slot}})
+    result = ledger.scheduler_health()
+    assert result["observed_cadence_s"] == {"high": 1200, "background": 120}
+    assert result["frequency_inversions"][0]["higher_class"] == "high"
