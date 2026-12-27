@@ -15,16 +15,16 @@ import re
 import sqlite3
 import random
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from paplog import observe as paplog
+from pap import feedback
 from pap.state import iter_jsonl
 from pap.retrieval import (TRANSFORMER_MODEL_ID, PairFeatures, cosine, embedding, hard_filter, pair_features, pair_family_key,
                             rank_score, select_stratified, time_bucket as _time_bucket,
-                            terms as retrieval_terms, cooldown_active,
-                            update_cooldown)
+                            terms as retrieval_terms, cooldown_active)
 
 import yaml
 
@@ -230,7 +230,7 @@ class Index:
         # Concurrent writers (two pulse jobs, a manual index, a model-invoked
         # evidence read) are expected; wait out short writer windows.
         self.db.execute("PRAGMA busy_timeout = 10000")
-        self.db.executescript(DDL)
+        self.db.executescript(DDL + feedback.DDL)
         if not any(col[1] == "projection_version" for col in self.db.execute("PRAGMA table_info(documents)")):
             try:
                 self.db.execute("ALTER TABLE documents ADD COLUMN projection_version TEXT")
@@ -542,85 +542,38 @@ class Index:
     def record_rejection(self, *, run_id: str, agent: str, candidate_id: str,
                          evidence_ids: Iterable[str], family_ids: Iterable[str],
                          recall_channels: Iterable[str], reason_code: str,
-                         anchor_refs: Iterable[str] = (), _persist_event: bool = True) -> None:
-        """Append a replayable rejection and update only derived cooldown state."""
-        at = now(); evidence_ids, family_ids = list(evidence_ids), list(family_ids)
-        recall_channels, anchor_refs = list(recall_channels), list(anchor_refs)
-        channel = recall_channels[0] if recall_channels else ""
-        pair_key = pair_family_key(*(list(family_ids)[:2] or [candidate_id, candidate_id]), channel)
-        event_id = "rej_" + digest("|".join((run_id, candidate_id, reason_code, at)))[:24]
-        if _persist_event:
-            self.db.execute("INSERT INTO candidate_rejections(event_id,run_id,agent,candidate_id,evidence_ids_json,family_ids_json,recall_channels_json,reason_code,pair_family_key,at,anchor_refs_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (event_id, run_id, agent, candidate_id, json.dumps(evidence_ids), json.dumps(family_ids), json.dumps(recall_channels), reason_code, pair_key, at, json.dumps(anchor_refs)))
-        if reason_code in {"LEXICAL_COLLISION", "WEAK_CONNECTION", "OBVIOUS_CONNECTION", "MODEL_REJECT_OTHER"}:
-            for anchor in anchor_refs:
-                row = self.db.execute("SELECT reject_count FROM cooldown_state WHERE scope_kind='anchor' AND scope_key=? AND reason_code=?", (anchor, reason_code)).fetchone()
-                count = (row[0] if row else 0) + 1
-                qualified = True
-                if reason_code == "LEXICAL_COLLISION":
-                    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-                    recent = self.db.execute("SELECT pair_family_key,anchor_refs_json FROM candidate_rejections WHERE reason_code='LEXICAL_COLLISION' AND at>=?", (cutoff,)).fetchall()
-                    qualified_pairs = {item["pair_family_key"] for item in recent if anchor in json.loads(item["anchor_refs_json"] or "[]")}
-                    qualified = len(qualified_pairs) >= 3
-                policy = update_cooldown(count, scope_kind="anchor") if reason_code == "LEXICAL_COLLISION" and qualified else {"reject_count": count, "cooldown_until": None, "penalty": min(1.0, count / 3)}
-                self.db.execute("INSERT INTO cooldown_state(scope_kind,scope_key,reason_code,reject_count,cooldown_until,penalty,last_reject_at) VALUES('anchor',?,?,?,?,?,?) ON CONFLICT(scope_kind,scope_key,reason_code) DO UPDATE SET reject_count=excluded.reject_count,cooldown_until=excluded.cooldown_until,penalty=excluded.penalty,last_reject_at=excluded.last_reject_at", (anchor, reason_code, policy["reject_count"], policy["cooldown_until"], policy["penalty"], at))
-        if reason_code in {"LEXICAL_COLLISION", "OBVIOUS_CONNECTION"}:
-            row = self.db.execute("SELECT reject_count FROM cooldown_state WHERE scope_kind='pair_family' AND scope_key=? AND reason_code=?", (pair_key, reason_code)).fetchone()
-            count = (row[0] if row else 0) + 1
-            policy = update_cooldown(count, scope_kind="pair_family") if count >= 2 else {"reject_count": count, "cooldown_until": None, "penalty": count / 3}
-            self.db.execute("INSERT INTO cooldown_state(scope_kind,scope_key,reason_code,reject_count,cooldown_until,penalty,last_reject_at) VALUES('pair_family',?,?,?,?,?,?) ON CONFLICT(scope_kind,scope_key,reason_code) DO UPDATE SET reject_count=excluded.reject_count,cooldown_until=excluded.cooldown_until,penalty=excluded.penalty,last_reject_at=excluded.last_reject_at", (pair_key, reason_code, policy["reject_count"], policy["cooldown_until"], policy["penalty"], at))
-        self.db.commit()
+                         anchor_refs: Iterable[str] = ()) -> None:
+        """Append a standalone rejection and update its projection atomically."""
+        families, channels = list(family_ids), list(recall_channels)
+        a, b = (families + [candidate_id, candidate_id])[:2]
+        pair = pair_family_key(a, b, channels[0] if channels else "")
+        with self.db:
+            feedback.append(self.db, at=now(), status="rejected", pair_key=pair, run_id=run_id,
+                            candidate_id=candidate_id, agent=agent, evidence_ids=evidence_ids,
+                            family_ids=families, recall_channels=channels, reason_code=reason_code,
+                            anchor_refs=anchor_refs)
+            feedback.project(self.db)
 
     def record_positive(self, *, family_ids: Iterable[str] = (), pair_key: str | None = None) -> None:
-        """Reduce exact-scope learned penalties after an accepted candidate."""
-        for family_id in family_ids:
-            self.db.execute("UPDATE evidence_family_state SET accepted_count=accepted_count+1,updated_at=? WHERE family_id=?", (now(), family_id))
-        if pair_key:
-            self.db.execute("UPDATE cooldown_state SET penalty=0,cooldown_until=NULL,last_positive_at=? WHERE scope_kind='pair_family' AND scope_key=?", (now(), pair_key))
-        self.db.commit()
+        """Persist a positive reset so that rebuilding cannot undo it."""
+        at = now()
+        with self.db:
+            feedback.append(self.db, at=at, status="accepted", pair_key=pair_key)
+            self.db.executemany(
+                "UPDATE evidence_family_state SET accepted_count=accepted_count+1,updated_at=? WHERE family_id=?",
+                [(at, family) for family in set(family_ids)])
+            feedback.project(self.db)
 
     def rebuild_derived_state(self) -> dict[str, int]:
-        """Rebuild cooldown materializations from the append-only event table."""
-        self.db.execute("DELETE FROM cooldown_state")
-        rows = self.db.execute("SELECT run_id,agent,candidate_id,evidence_ids_json,family_ids_json,recall_channels_json,reason_code,pair_family_key,at,anchor_refs_json FROM candidate_rejections ORDER BY at,event_id").fetchall()
-        for row in rows:
-            self.record_rejection(run_id=row["run_id"], agent=row["agent"], candidate_id=row["candidate_id"], evidence_ids=json.loads(row["evidence_ids_json"]), family_ids=json.loads(row["family_ids_json"]), recall_channels=json.loads(row["recall_channels_json"]), reason_code=row["reason_code"], anchor_refs=json.loads(row["anchor_refs_json"] or "[]"), _persist_event=False)
-        return {"rejection_events": len(rows), "cooldown_rows": self.db.execute("SELECT count(*) FROM cooldown_state").fetchone()[0]}
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            return feedback.project(self.db)
 
     def complete_retrieval(self, *, run_id: str, agent: str, decisions: Iterable[Mapping[str, Any]]) -> dict[str, int]:
-        """Consume optional structured judge decisions without requiring them.
-
-        A decision is ``{candidate_id, status, reason_code?, anchor_refs?}``.
-        Unknown IDs are ignored, keeping completion idempotent and safe when a
-        model returns a prose response instead of the optional envelope.
-        """
-        row = self.db.execute("SELECT metadata_json FROM retrieval_runs WHERE retrieval_run_id=?", (run_id,)).fetchone()
-        if not row: return {"seen": 0, "accepted": 0, "rejected": 0}
-        metadata = json.loads(row[0]); records = {x.get("candidate_id"): x for x in metadata.get("candidate_records", [])}
-        seen = accepted = rejected = 0
-        for decision in decisions:
-            candidate_id = str(decision.get("candidate_id") or "")
-            candidate = records.get(candidate_id)
-            if not candidate: continue
-            seen += 1
-            families = candidate.get("family_ids", [])
-            for family in families:
-                self.db.execute("INSERT INTO evidence_family_state(family_id,last_llm_seen_at,llm_seen_count,updated_at) VALUES(?,?,?,?) ON CONFLICT(family_id) DO UPDATE SET last_llm_seen_at=excluded.last_llm_seen_at,llm_seen_count=evidence_family_state.llm_seen_count+1,updated_at=excluded.updated_at", (family, now(), 1, now()))
-            status = str(decision.get("status") or decision.get("decision") or "").lower()
-            if status in {"accepted", "accept", "delivered"}:
-                if status == "delivered" and candidate.get("pair_key"):
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO delivered_connections(pair_key, observed_at, metadata_json) "
-                        "VALUES (?, ?, ?)",
-                        (candidate["pair_key"], now(), json.dumps({"run_id": run_id, "agent": agent})),
-                    )
-                accepted += 1
-                self.record_positive(family_ids=families, pair_key=candidate.get("pair_key"))
-            else:
-                rejected += 1
-                self.record_rejection(run_id=run_id, agent=agent, candidate_id=candidate_id, evidence_ids=[candidate.get("left_evidence_id"), candidate.get("right_evidence_id")], family_ids=families, recall_channels=candidate.get("retrieval", {}).get("channels", []), reason_code=str(decision.get("reason_code") or "MODEL_REJECT_OTHER"), anchor_refs=decision.get("anchor_refs", []))
-        metadata.update({"model_seen_count": seen, "model_accepted_count": accepted, "model_rejected_count": rejected, "completed_at": now()})
-        self.db.execute("UPDATE retrieval_runs SET metadata_json=? WHERE retrieval_run_id=?", (json.dumps(metadata, ensure_ascii=False), run_id)); self.db.commit()
-        return {"seen": seen, "accepted": accepted, "rejected": rejected}
+        """Return cumulative decisions for a run. Corrections require a higher decision_version."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            return feedback.complete(self.db, run_id, agent, decisions, now())
 
     def _qualified_pair(
         self, left: sqlite3.Row, right: sqlite3.Row, features: PairFeatures,
