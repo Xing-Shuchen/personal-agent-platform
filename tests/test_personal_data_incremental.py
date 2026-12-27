@@ -395,3 +395,29 @@ def test_adopt_pre_upgrade_calendar_without_duplicate_or_unhiding(store):
     lifecycle.forget_records(layout, conn, record_id=record["record_id"])
     assert _calendar(store, event.replace("SEQUENCE:2", "SEQUENCE:3"))["updated"] == 0
     assert not _busy(store, "2026-01-01T00:00", "2026-01-02T00:00")
+
+
+@pytest.mark.parametrize("cancel_first", [True, False])
+def test_series_cancellation_hides_detached_instances_only_in_its_calendar(store, cancel_first):
+    cancellation = _event("repeat", "SEQUENCE:3")
+    moved = _event("repeat", "RECURRENCE-ID:20261215T090000\nDTSTART:20261215T103000\n"
+                   "DURATION:PT30M\nSEQUENCE:2\nSUMMARY:Moved")
+    master = _event("repeat", "DTSTART:20261214T090000\nRRULE:FREQ=DAILY;COUNT=2\n"
+                    "DURATION:PT30M\nSEQUENCE:2\nSUMMARY:Regular")
+    start, end = "2026-12-14T00:00", "2026-12-16T00:00"
+    if not cancel_first:
+        _calendar(store, master + moved, "work/repeat.ics")
+        assert len(_busy(store, start, end)) == 2
+    _calendar(store, cancellation, "work/repeat.ics", method="CANCEL")
+    _calendar(store, moved + master, "work/repeat.ics")
+    assert _busy(store, start, end) == []
+    _calendar(store, master + moved, "other/repeat.ics")
+    assert [event["title"] for event in _busy(store, start, end)] == ["Regular", "Moved"]
+    _calendar(store, master.replace("SEQUENCE:2", "SEQUENCE:4"), "work/repeat.ics")
+    assert [event["title"] for event in _busy(store, start, end)] == [
+        "Regular", "Regular", "Regular", "Moved",
+    ]
+    _calendar(store, (master + moved).replace("SEQUENCE:2", "SEQUENCE:4"), "work/repeat.ics")
+    assert [event["title"] for event in _busy(store, start, end)] == [
+        "Regular", "Regular", "Moved", "Moved",
+    ]

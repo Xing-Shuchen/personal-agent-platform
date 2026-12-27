@@ -106,6 +106,10 @@ def _parse(block: str, default: str, cancelled: bool) -> tuple[dict, datetime | 
     return fields, start, end
 
 
+def _key(scope: str, uid: str, instance: str | None) -> str:
+    return compute_dedup_key(SYSTEM, native_id=json.dumps([scope, uid, instance]))
+
+
 def ingest_event(layout: db.PDSLayout, conn: sqlite3.Connection, block: str, unit: bronze.Unit,
                  ref: str, tz_name: str, *, method_cancel: bool = False) -> str:
     fields, start, end = _parse(block, tz_name, method_cancel)
@@ -118,8 +122,7 @@ def ingest_event(layout: db.PDSLayout, conn: sqlite3.Connection, block: str, uni
     native = bronze.event_native_id(uid, raw_fields) if uid else None
     synthetic = f"{path.stem}_{unit.anchor.split('=')[-1]}"
     legacy = compute_dedup_key(SYSTEM, native_id=native or bronze.event_native_id(synthetic, raw_fields))
-    key = (compute_dedup_key(SYSTEM, native_id=json.dumps([scope, uid, fields["recurrence_id"]]))
-           if uid else unit.anonymous_key(SYSTEM, ref))
+    key = _key(scope, uid, fields["recurrence_id"]) if uid else unit.anonymous_key(SYSTEM, ref)
     version = fields["sequence"], fields["stamp"]
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -130,19 +133,21 @@ def ingest_event(layout: db.PDSLayout, conn: sqlite3.Connection, block: str, uni
             if prior and Path(prior["source_raw_ref"]).parent == path.parent:
                 conn.execute("UPDATE records SET dedup_key=? WHERE record_id=?", (key, prior["record_id"]))
                 old = prior
+        cancelled = conn.execute("SELECT sequence,stamp FROM calendar_cancellations WHERE dedup_key=?", (key,)).fetchone()
+        if cancelled and version <= tuple(cancelled):
+            return "duplicates"
+        # Keep the series cancellation boundary even after reactivation. It
+        # invalidates detached overrides from the previous invitation, including
+        # exceptions that arrived before the master or in a different file.
+        if fields["cancelled"] and not fields["recurrence_id"]:
+            conn.execute("INSERT OR REPLACE INTO calendar_cancellations VALUES (?,?,?)", (key, *version))
         if old:
             previous = json.loads(old["payload_json"])
             prev_version = previous.get("sequence", 0), previous.get("stamp", "")
             if version < prev_version or (version == prev_version and previous.get("cancelled") and not fields["cancelled"]):
                 return "duplicates"
-        cancelled = conn.execute("SELECT sequence,stamp FROM calendar_cancellations WHERE dedup_key=?", (key,)).fetchone()
-        if cancelled and version <= tuple(cancelled):
-            return "duplicates"
         if not start and not old:
-            conn.execute("INSERT OR REPLACE INTO calendar_cancellations VALUES (?,?,?)", (key, *version))
             return "cancelled"
-        if cancelled:
-            conn.execute("DELETE FROM calendar_cancellations WHERE dedup_key=?", (key,))
         # A cancellation can have no DTSTART. Keep the last known time only as
         # history. Superseded instances also suppress their original slot.
         zone = ZoneInfo(tz_name)
@@ -169,6 +174,14 @@ def occurrences(conn: sqlite3.Connection, start: datetime, end: datetime, *, bus
     events = []
     exceptions = set()
     inactive = set()
+    active_masters = set()
+    cancelled_series = set()
+    # Read-only clients may still be looking at a pre-migration database.
+    cutoffs = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='calendar_cancellations'").fetchone():
+        cutoffs = {r[0]: (r[1], r[2]) for r in conn.execute(
+            "SELECT dedup_key,sequence,stamp FROM calendar_cancellations"
+        )}
     for row in conn.execute(
         "SELECT record_id,logical_date,occurred_at,ended_at,timezone,payload_json,redacted_summary,authority_tier,status "
         "FROM records WHERE domain='calendar'"
@@ -176,12 +189,20 @@ def occurrences(conn: sqlite3.Connection, start: datetime, end: datetime, *, bus
         data = json.loads(row["payload_json"])
         series = (data.get("calendar_id"), data.get("uid") or row["record_id"])
         if data.get("recurrence_id"):
+            cutoff = cutoffs.get(_key(*series, None)) if cutoffs else None
+            if cutoff:
+                cancelled_series.add(series)
+                if (data.get("sequence", 0), data.get("stamp", "")) <= cutoff:
+                    continue
             exceptions.add((series, data["recurrence_id"]))
         elif row["status"] != "active":
             inactive.add(series)
+        else:
+            active_masters.add(series)
         if row["status"] == "active" and not (busy_only and data.get("transparent")):
             events.append((row, data, series))
 
+    inactive.update(cancelled_series - active_masters)
     result = []
     for row, data, series in events:
         if series in inactive:
