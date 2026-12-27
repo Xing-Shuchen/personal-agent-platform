@@ -41,7 +41,7 @@ import json
 import os
 import sqlite3
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -200,8 +200,11 @@ def _event_timestamp(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).isoformat()
-    except ValueError:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            return None  # Cannot infer the runner's offset from the local host.
+        return stamp.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
         return None
 
 

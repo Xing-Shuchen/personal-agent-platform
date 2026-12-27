@@ -1089,3 +1089,64 @@ def test_configured_job_environment_does_not_skip(tmp_path, monkeypatch):
                     run_log=tmp_path / "runs.jsonl", command_runner=runner)
     assert result.status == "success"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("stage", ["usage_probe", "tool_probe", "tool_event", "model_event", "malformed_usage"])
+def test_usage_failures_preserve_one_terminal_record_and_runner_outcome(tmp_path, monkeypatch, stage, exit_code):
+    from pap import run
+
+    log = tmp_path / "runs.jsonl"
+    def usage(*_):
+        if stage == "usage_probe":
+            raise TypeError("synthetic private details")
+        if stage == "malformed_usage":
+            return {"input_tokens": object()}
+        return {"input_tokens": 5}
+
+    def tools(*_):
+        if stage == "tool_probe":
+            raise OSError("synthetic private details")
+        return [{"name": "test", "tool_call_id": "id", "started_at": "2026-09-20T10:00:00Z"}]
+
+    seen = []
+    def observe(event, **kwargs):
+        seen.append(event)
+        if (stage, event) in {("model_event", "pap.model.call"), ("tool_event", "pap.tool.call")}:
+            raise RuntimeError("synthetic private details")
+    monkeypatch.setattr(run.paplog, "event", observe)
+    monkeypatch.setattr(run, "trajectory_tools", tools)
+    result = invoke(
+        root=tmp_path, spec=_usage_root(tmp_path), skill="sample-skill", run_log=log, usage_probe=usage,
+        command_runner=lambda cmd, **_: subprocess.CompletedProcess(cmd, exit_code, "result", "failure"),
+    )
+    entries = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["event"] for r in entries] == ["run.started", "run.completed"]
+    assert entries[-1]["status"] == result.status == ("failed" if exit_code else "success")
+    assert result.response == "result" and result.returncode == exit_code
+    assert entries[-1]["usage"]["collection_errors"][0]["stage"] == (
+        "usage_probe" if stage == "malformed_usage" else stage
+    )
+    assert "synthetic private details" not in log.read_text()
+    if stage not in ("usage_probe", "malformed_usage"):
+        assert entries[-1]["input_tokens"] == 5
+    if stage != "tool_probe":
+        assert "pap.tool.call" in seen
+
+
+def test_runner_failure_probe_and_bad_opencode_usage_preserve_actual_response(tmp_path):
+    def failed_probe(*_):
+        raise ValueError("unparseable event")
+    log = tmp_path / "runs.jsonl"
+    result = invoke(
+        root=tmp_path, spec=_usage_root(tmp_path), skill="sample-skill", run_log=log,
+        failure_probe=failed_probe,
+        command_runner=lambda cmd, **_: subprocess.CompletedProcess(cmd, 7, "", "unavailable"),
+    )
+    assert result.status == "failed" and result.returncode == 7 and result.error == "unavailable"
+    assert runs(log)[0]["usage"]["collection_errors"][0]["stage"] == "failure_probe"
+    response, _ = _opencode_output(
+        '{"type":"step_finish","tokens":{"input":NaN,"output":4},"cost":Infinity}\n'
+        '{"type":"text","text":"complete"}\n'
+    )
+    assert response == "complete"

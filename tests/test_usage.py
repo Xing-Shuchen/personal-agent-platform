@@ -525,3 +525,22 @@ def test_session_failure_skips_unavailable_decoder(tmp_path, monkeypatch, failur
         raise failure
     monkeypatch.setattr("pap.usage.subprocess.run", unavailable)
     assert session_failure("world-historian", WH_RUN, state_dir=tmp_path) == "trajectory error"
+
+
+@pytest.mark.parametrize(("start", "end", "duration"), [
+    ("2026-01-01T10:00:00", "2026-01-01T10:00:02Z", None),
+    ("2026-01-01T10:00:00Z", "2026-01-01T10:00:02", None),
+    ("bad", "2026-01-01T10:00:02Z", None),
+    ("2026-01-01T10:00:00+08:00", "2026-01-01T02:00:02Z", 2000),
+    ("0001-01-01T00:00:00+01:00", "2026-01-01T10:00:02Z", None),
+])
+def test_trajectory_does_not_guess_duration_for_unknown_offsets(tmp_path, start, end, duration):
+    write_trajectory(tmp_path, [
+        {"type": kind, "sessionKey": SESSION, "ts": stamp,
+         "data": {"toolCallId": "mixed", "name": "lookup", "success": True}}
+        for kind, stamp in [("tool.call", start), ("tool.result", end)]
+    ])
+    tool, = trajectory_tools("personal-historian", RUN, state_dir=tmp_path)
+    assert tool["success"] and tool["duration_ms"] == duration
+    for key in ("started_at", "completed_at"):
+        assert tool[key] is None or tool[key].endswith("+00:00")

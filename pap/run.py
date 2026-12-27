@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import shlex
@@ -12,11 +13,11 @@ import subprocess
 import tempfile
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .spec import AgentSpec
 from .state import append_jsonl, read_jsonl
@@ -226,6 +227,10 @@ def opencode_provider_failure(*texts: str | None) -> bool:
     return any(marker in haystack for marker in OPENCODE_PROVIDER_FAILURE_MARKERS)
 
 
+def _finite_measurement(value: Any) -> bool:
+    return (type(value) is int or (type(value) is float and math.isfinite(value))) and value >= 0
+
+
 def _opencode_output(stdout: str) -> tuple[str, dict[str, Any]]:
     """Read OpenCode's JSON-lines response and runner-reported token usage."""
 
@@ -250,12 +255,12 @@ def _opencode_output(stdout: str) -> tuple[str, dict[str, Any]]:
             tokens = payload.get("tokens") if isinstance(payload, dict) else event.get("tokens")
             if isinstance(tokens, dict):
                 input_value, output_value = tokens.get("input"), tokens.get("output")
-                if isinstance(input_value, (int, float)) and isinstance(output_value, (int, float)):
+                if _finite_measurement(input_value) and _finite_measurement(output_value):
                     input_tokens += int(input_value)
                     output_tokens += int(output_value)
                     saw_usage = True
             event_cost = payload.get("cost") if isinstance(payload, dict) else event.get("cost")
-            if isinstance(event_cost, (int, float)):
+            if _finite_measurement(event_cost):
                 cost += event_cost
                 saw_usage = True
     usage = ({"input_tokens": input_tokens, "output_tokens": output_tokens,
@@ -373,6 +378,16 @@ def _run_process(
                              "termination_signal": -completed.returncode if completed.returncode < 0 else None, **(attributes or {}),
                              "action.effect": "execute", "action.scope": "local"})
     return completed
+
+
+@contextmanager
+def _optional_observation(usage: dict[str, Any], stage: str) -> Iterator[None]:
+    """A bad metric or telemetry sink must not settle a runner's business outcome."""
+    try:
+        yield
+    except Exception as exc:
+        # Tool payloads, paths and provider errors can be private.
+        usage.setdefault("collection_errors", []).append({"stage": stage, "error_type": type(exc).__name__})
 
 
 def invoke(
@@ -518,6 +533,15 @@ def invoke(
     read_failure = failure_probe if failure_probe is not None else (
         session_failure if command_runner is None and runner_backend == "openclaw" else None
     )
+    def recorded_session_failure() -> str | None:
+        if read_failure is not None:
+            with _optional_observation(usage, "failure_probe"):
+                detail = read_failure(spec.name, run_id)
+                if detail is not None and not isinstance(detail, str):
+                    raise TypeError("invalid failure detail")
+                return detail
+        return None
+
     runner = command_runner or subprocess.run
     skill_text = ""
     if runner_backend != "command":
@@ -696,7 +720,7 @@ def invoke(
             # is read before settling for the retryable default.
             failure_kind = f"signal:{-returncode}" if returncode < 0 else ("command" if runner_backend == "command" else "runner")
             if runner_backend == "openclaw":
-                recorded_failure = read_failure(spec.name, run_id) if read_failure is not None else None
+                recorded_failure = recorded_session_failure()
                 quota_exhausted = provider_quota(response, error, recorded_failure)
                 if not error and recorded_failure:
                     error = recorded_failure
@@ -770,7 +794,7 @@ def invoke(
             failure_kind = ""
             if returncode:
                 failure_kind = "runner"
-                recorded_failure = read_failure(spec.name, run_id) if read_failure is not None else None
+                recorded_failure = recorded_session_failure()
                 if not error and recorded_failure:
                     error = recorded_failure
                 if provider_rejection(response, error, recorded_failure):
@@ -833,53 +857,62 @@ def invoke(
         # §31: what the model actually consumed is the runner's to report.  This
         # asks after the turn — including after a failed or timed-out one, which
         # still spent tokens — and never changes the run's outcome.
-        model_usage = probe(spec.name, run_id)
-        if model_usage is not None:
-            usage["model"] = model_usage
+        with _optional_observation(usage, "usage_probe"):
+            measured = probe(spec.name, run_id)
+            if measured is not None:
+                if not isinstance(measured, dict):
+                    raise TypeError("invalid model usage")
+                # An unserializable metric must not poison the terminal record.
+                json.dumps(measured, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+                model_usage = measured
+                usage["model"] = model_usage
         # The runner stores the actual tool lifecycle in its trajectory DB.
         # Reading it after the turn avoids inventing tool calls from rendered
         # stdout while retaining the exact run attribution via its session key.
-        tool_events = trajectory_tools(spec.name, run_id)
+        with _optional_observation(usage, "tool_probe"):
+            tool_events = list(trajectory_tools(spec.name, run_id))
     if usage.get("model"):
-        measured = usage["model"]
-        model_trace = {"trace_id": skill_trace["trace_id"], "parent_span_id": skill_trace["span_id"], "span_id": span_id()}
-        paplog.event("pap.model.call", kind="action", phase="completed" if returncode == 0 else "failed",
-                     trace=model_trace, severity="INFO" if returncode == 0 else "ERROR",
-                     attributes={"provider": measured.get("provider") or provider_name,
-                                 "requested_model": effective_model, "returned_model": measured.get("model") or model_name,
-                                 "input_tokens": measured.get("input_tokens"), "output_tokens": measured.get("output_tokens"),
-                                 "cache_read_tokens": measured.get("cache_read_tokens"), "cache_write_tokens": measured.get("cache_write_tokens"),
-                                 "reasoning_tokens": measured.get("reasoning_tokens"), "pricing_version": measured.get("pricing_version"),
-                                 "latency_ms": measured.get("latency_ms"),
-                                 "retry_count": int(fallback_attempted),
-                                 "fallback_count": int(fallback_attempted), "cost.amount": measured.get("cost"),
-                                 "cost.currency": measured.get("currency", "CNY"), "cost.source": measured.get("source", "unknown"),
-                                 **model_route},
-                     outcome={"status": "ok" if returncode == 0 else "error"},
-                     execution={"run_id": run_id, "operation_id": skill_operation_id, "action_id": ulid()}, agent=agent_metadata, skill={"id": skill, "definition_version": skill_version}, job={"id": job_id} if job_id else {}, **code_provenance)
+        with _optional_observation(usage, "model_event"):
+            measured = usage["model"]
+            model_trace = {"trace_id": skill_trace["trace_id"], "parent_span_id": skill_trace["span_id"], "span_id": span_id()}
+            paplog.event("pap.model.call", kind="action", phase="completed" if returncode == 0 else "failed",
+                         trace=model_trace, severity="INFO" if returncode == 0 else "ERROR",
+                         attributes={"provider": measured.get("provider") or provider_name,
+                                     "requested_model": effective_model, "returned_model": measured.get("model") or model_name,
+                                     "input_tokens": measured.get("input_tokens"), "output_tokens": measured.get("output_tokens"),
+                                     "cache_read_tokens": measured.get("cache_read_tokens"), "cache_write_tokens": measured.get("cache_write_tokens"),
+                                     "reasoning_tokens": measured.get("reasoning_tokens"), "pricing_version": measured.get("pricing_version"),
+                                     "latency_ms": measured.get("latency_ms"),
+                                     "retry_count": int(fallback_attempted),
+                                     "fallback_count": int(fallback_attempted), "cost.amount": measured.get("cost"),
+                                     "cost.currency": measured.get("currency", "CNY"), "cost.source": measured.get("source", "unknown"),
+                                     **model_route},
+                         outcome={"status": "ok" if returncode == 0 else "error"},
+                         execution={"run_id": run_id, "operation_id": skill_operation_id, "action_id": ulid()}, agent=agent_metadata, skill={"id": skill, "definition_version": skill_version}, job={"id": job_id} if job_id else {}, **code_provenance)
     for tool_event in tool_events:
-        tool_trace = {"trace_id": skill_trace["trace_id"], "parent_span_id": skill_trace["span_id"], "span_id": span_id()}
-        tool_execution = {"run_id": run_id, "operation_id": skill_operation_id, "action_id": ulid()}
-        tool_attributes = {
-            "tool.name": tool_event["name"],
-            "tool.call_id": tool_event["tool_call_id"],
-            "tool.arguments": tool_event.get("arguments"),
-            "action.effect": "execute",
-            "action.scope": "external",
-        }
-        if tool_event.get("started_at"):
-            paplog.event("pap.tool.call", kind="action", phase="started", trace=tool_trace,
-                         execution=tool_execution, agent=agent_metadata,
-                         skill={"id": skill, "definition_version": skill_version}, job={"id": job_id} if job_id else {},
-                         attributes=tool_attributes, **code_provenance)
-        if tool_event.get("completed_at"):
-            success = tool_event.get("success") is True
-            paplog.event("pap.tool.call", kind="action", phase="completed" if success else "failed",
-                         severity="INFO" if success else "ERROR", trace=tool_trace, execution=tool_execution,
-                         agent=agent_metadata, skill={"id": skill, "definition_version": skill_version},
-                         job={"id": job_id} if job_id else {}, outcome={"status": "ok" if success else "error"},
-                         duration_ms=tool_event.get("duration_ms"),
-                         attributes={**tool_attributes, "tool.result": tool_event.get("result")}, **code_provenance)
+        with _optional_observation(usage, "tool_event"):
+            tool_trace = {"trace_id": skill_trace["trace_id"], "parent_span_id": skill_trace["span_id"], "span_id": span_id()}
+            tool_execution = {"run_id": run_id, "operation_id": skill_operation_id, "action_id": ulid()}
+            tool_attributes = {
+                "tool.name": tool_event["name"],
+                "tool.call_id": tool_event["tool_call_id"],
+                "tool.arguments": tool_event.get("arguments"),
+                "action.effect": "execute",
+                "action.scope": "external",
+            }
+            if "started_at" in tool_event:
+                paplog.event("pap.tool.call", kind="action", phase="started", trace=tool_trace,
+                             execution=tool_execution, agent=agent_metadata,
+                             skill={"id": skill, "definition_version": skill_version}, job={"id": job_id} if job_id else {},
+                             attributes=tool_attributes, **code_provenance)
+            if "completed_at" in tool_event:
+                success = tool_event.get("success") is True
+                paplog.event("pap.tool.call", kind="action", phase="completed" if success else "failed",
+                             severity="INFO" if success else "ERROR", trace=tool_trace, execution=tool_execution,
+                             agent=agent_metadata, skill={"id": skill, "definition_version": skill_version},
+                             job={"id": job_id} if job_id else {}, outcome={"status": "ok" if success else "error"},
+                             duration_ms=tool_event.get("duration_ms"),
+                             attributes={**tool_attributes, "tool.result": tool_event.get("result")}, **code_provenance)
     raw_response = response
     response_normalization: str | None = None
     if returncode == 0:
