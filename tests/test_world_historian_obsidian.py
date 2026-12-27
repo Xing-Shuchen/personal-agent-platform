@@ -402,6 +402,105 @@ def test_foreign_file_is_never_deleted_on_rename(tmp_path):
     assert outcome["errors"] == []
 
 
+def test_first_sync_preserves_existing_notes_and_links_to_the_actual_file(tmp_path):
+    conn = fresh(tmp_path)
+    db.store_bundle(conn, {"threads": [
+        {"id": "thr_1", "title": "Existing"},
+        {"id": "thr_2", "title": "Other", "related_threads": [{"thread_id": "thr_1"}]},
+    ]})
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    index = tmp_path / "index.json"
+    foreign = {
+        "Existing.md": b"Written by a human.\n",
+        "Existing-1.md": b'Body example\nthread_id: "thr_1"\n',
+        "Existing-1-2.md": b"\xff\xfe",
+    }
+    for name, data in foreign.items():
+        (vault / name).write_bytes(data)
+    snapshots = [db.thread_snapshot(conn, tid) for tid in ("thr_1", "thr_2")]
+    outcome = obsidian.sync_threads(snapshots, vault, index)
+    assert not outcome["errors"]
+    assert {name: (vault / name).read_bytes() for name in foreign} == foreign
+    paths = json.loads(index.read_text())["threads"]
+    target = vault / paths["thr_1"]
+    assert target.name not in foreign
+    assert 'thread_id: "thr_1"' in target.read_text()
+    assert f"[[{target.stem}]]" in (vault / paths["thr_2"]).read_text()
+
+    # Losing the index must neither claim the original nor create extra copies.
+    index.unlink()
+    repeated = obsidian.sync_threads(snapshots, vault, index)
+    assert not repeated["written"] and not repeated["errors"]
+    assert json.loads(index.read_text())["threads"] == paths
+    assert len(list(vault.glob("*.md"))) == 5
+
+
+def test_stale_index_and_a_matching_id_alone_do_not_prove_ownership(tmp_path):
+    conn = fresh(tmp_path)
+    db.store_bundle(conn, {"threads": [{"id": "thr_1", "title": "Existing"}]})
+    vault, _ = sync(conn, tmp_path, ["thr_1"])
+    original = only_file(vault)
+    manual = '---\ntype: note\nthread_id: "thr_1"\n---\n# 手工批注\nPrivate annotation\n'
+    original.write_text(manual)
+    _, outcome = sync(conn, tmp_path, ["thr_1"])
+    assert original.read_text() == manual
+    assert outcome["removed"] == [] and not outcome["errors"]
+    assert len(outcome["written"]) == 1
+    assert "Private annotation" not in Path(outcome["written"][0]).read_text()
+
+
+def test_rename_into_occupied_closed_path_carries_only_owned_annotations(tmp_path):
+    conn = fresh(tmp_path)
+    db.store_bundle(conn, {"threads": [{"id": "thr_1", "title": "Before"}]})
+    vault, _ = sync(conn, tmp_path, ["thr_1"])
+    original = only_file(vault)
+    original.write_text(original.read_text().replace("（无）", "Keep me."))
+    occupied = vault / "closed_threads" / "After.md"
+    occupied.parent.mkdir()
+    occupied.write_text("Other note.\n")
+    db.store_bundle(conn, {"threads": [{"id": "thr_1", "title": "After", "status": "closed"}]})
+    _, outcome = sync(conn, tmp_path, ["thr_1"])
+    assert not outcome["errors"]
+    assert occupied.read_text() == "Other note.\n"
+    assert not original.exists()
+    target = Path(outcome["written"][0])
+    assert target.parent == occupied.parent and "Keep me." in target.read_text()
+
+
+def test_material_slug_cannot_overwrite_an_unmanaged_file(tmp_path):
+    conn = fresh(tmp_path)
+    result = db.store_bundle(conn, quote_bundle())
+    vault = tmp_path / "vault"
+    material = vault / "原文素材" / "example-statement.md"
+    material.parent.mkdir(parents=True)
+    material.write_text("Original source notes.\n")
+    outcome = obsidian.sync_threads(
+        [db.thread_snapshot(conn, result["refs"]["t1"])], vault, tmp_path / "index.json"
+    )
+    assert material.read_text() == "Original source notes.\n"
+    assert outcome["errors"] and not outcome["written"]
+
+
+def test_note_created_while_rendering_wins_over_new_projection(tmp_path, monkeypatch):
+    conn = fresh(tmp_path)
+    db.store_bundle(conn, {"threads": [{"id": "thr_1", "title": "Existing"}]})
+    vault, index = tmp_path / "vault", tmp_path / "index.json"
+    target = vault / "Existing.md"
+    render = obsidian.render_snapshot
+
+    def concurrent_write(*args, **kwargs):
+        target.write_text("Saved by the reader.\n")
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(obsidian, "render_snapshot", concurrent_write)
+    outcome = obsidian.sync_threads([db.thread_snapshot(conn, "thr_1")], vault, index)
+    assert target.read_text() == "Saved by the reader.\n"
+    assert outcome["errors"] and not outcome["written"]
+    assert not index.exists()
+    assert list(vault.iterdir()) == [target]
+
+
 def test_resync_with_new_timestamp_leaves_file_untouched(tmp_path):
     """A re-render that only moves ``updated:`` must not rewrite the file."""
     conn = fresh(tmp_path)

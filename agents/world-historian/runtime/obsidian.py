@@ -2,7 +2,8 @@
 
 Target: a locally configured Obsidian directory — one file per thread.
 The Chronicle database stays the single source of truth: files
-are projections, overwritten from the database on every sync. A file is
+are projections, refreshed only when their frontmatter proves ownership.
+An occupied thread name is disambiguated before rendering links. A file is
 written only when the corresponding thread is created or modified in a
 committed bundle (``touched_threads``); the caller decides when to sync.
 
@@ -23,6 +24,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -91,7 +93,12 @@ def thread_filename(title: str, thread_id: str, taken: set[str]) -> str:
     name = f"{base}.md"
     if name in taken:
         suffix = thread_id.rsplit("_", 1)[-1][:6] or thread_id[:6]
+        suffix = _UNSAFE_CHARS.sub("-", suffix)
         name = f"{base}-{suffix}.md"
+        n = 2
+        while name in taken:
+            name = f"{base}-{suffix}-{n}.md"
+            n += 1
     return name
 
 
@@ -545,10 +552,49 @@ def _git_committed_manual_notes(path: Path, marker: str) -> str | None:
     return None
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+def _atomic_write(path: Path, text: str, *, create_only: bool = False) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if create_only:
+            # Publish without replacing a note created after path planning.
+            os.link(tmp, path)
+        else:
+            os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def _read_projection(path: Path, tid: str, *, quote: dict[str, Any] | None = None) -> str | None:
+    """Only a matching generated frontmatter grants ownership. The index is a hint."""
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise SyncError(f"occupied path: {path}")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError as exc:
+        raise SyncError(f"unreadable note: {path}") from exc
+    front = re.match(r"\A---\n(.*?)\n---(?:\n|$)", text, re.DOTALL)
+    try:
+        fields = yaml.load(front[1], Loader=yaml.BaseLoader) if front else None
+    except yaml.YAMLError:
+        fields = None
+    if isinstance(fields, dict) and fields.get("area") == "world-historian":
+        if quote is None:
+            if (fields.get("type") == "note" and fields.get("thread_id") == tid
+                    and fields.get("source") == "world-historian chronicle"):
+                return text
+        elif (fields.get("type") == "source-material"
+              and fields.get("event_id") == str(quote.get("event_id") or "")):
+            # Legacy materials were identified by their thread, event and slug.
+            if fields.get("quote_id"):
+                if fields["quote_id"] == str(quote.get("id")):
+                    return text
+            elif fields.get("thread_id") == tid:
+                return text
+    raise SyncError(f"refusing to overwrite an unrelated note: {path}")
 
 
 _UPDATED_LINE = re.compile(r"^updated: .*$", re.MULTILINE)
@@ -564,22 +610,19 @@ def _normalize_updated(text: str) -> str:
     return _UPDATED_LINE.sub(_UPDATED_PLACEHOLDER, text, count=1)
 
 
-def _write_if_changed(path: Path, text: str) -> bool:
+def _write_if_changed(path: Path, text: str, existing: str | None) -> bool:
     """Write ``text`` unless the file already holds it, ignoring ``updated:``.
 
     Returns ``True`` when the file was (re)written. An unchanged file is left
     untouched so a re-render that only moves the ``updated:`` timestamp does
     not bump the mtime or create a git diff.
     """
-    if path.exists():
-        try:
-            existing = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            existing = None
-        if existing is not None and \
-                _normalize_updated(existing) == _normalize_updated(text):
+    if existing is not None:
+        if _normalize_updated(existing) == _normalize_updated(text):
             return False
-    _atomic_write(path, text)
+        if path.is_symlink() or path.read_text(encoding="utf-8") != existing:
+            raise SyncError(f"note changed during sync: {path}")
+    _atomic_write(path, text, create_only=existing is None)
     return True
 
 
@@ -588,7 +631,7 @@ def _load_index(index_path: Path) -> dict[str, Any]:
         return {"version": _INDEX_VERSION, "threads": {}}
     try:
         loaded = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {"version": _INDEX_VERSION, "threads": {}}
     if not isinstance(loaded, dict) or not isinstance(loaded.get("threads"), dict):
         return {"version": _INDEX_VERSION, "threads": {}}
@@ -601,7 +644,7 @@ def _thread_id_marker(thread_id: str) -> str:
 
 
 def _plan_thread_paths(snapshots: list[dict[str, Any]],
-                       threads: dict[str, str]) -> dict[str, str]:
+                       threads: dict[str, str], vault: Path) -> dict[str, str]:
     """Allocate the whole batch before rendering links to later snapshots."""
     planned = dict(threads)
     taken: dict[str, set[str]] = {}
@@ -615,7 +658,14 @@ def _plan_thread_paths(snapshots: list[dict[str, Any]],
         dir_key = CLOSED_DIR if str(snapshot.get("status") or "active") == "closed" else ""
         names = taken.setdefault(dir_key, set())
         others = names - ({prev_name} if prev_name and prev_dir == dir_key else set())
-        name = thread_filename(str(snapshot.get("title") or "untitled"), tid, others)
+        while True:
+            name = thread_filename(str(snapshot.get("title") or "untitled"), tid, others)
+            try:
+                _read_projection(vault / dir_key / name, tid)
+            except SyncError:
+                others.add(name)
+            else:
+                break
         names.add(name)
         if prev_name and prev_dir != dir_key:
             taken.get(prev_dir, set()).discard(prev_name)
@@ -649,11 +699,10 @@ def sync_threads(
         return outcome
     index = _load_index(index_path)
     threads = index["threads"]
-    planned = _plan_thread_paths(snapshots, threads)
-    thread_notes = _vault_thread_notes(vault, planned)
-
     try:
         vault.mkdir(parents=True, exist_ok=True)
+        planned = _plan_thread_paths(snapshots, threads, vault)
+        thread_notes = _vault_thread_notes(vault, planned)
     except OSError as exc:
         outcome["errors"].append(f"vault unavailable: {exc}")
         return outcome
@@ -672,12 +721,14 @@ def sync_threads(
                     continue
                 materials_dir.mkdir(parents=True, exist_ok=True)
                 mat_path = materials_dir / f"{slug}.md"
+                material = _read_projection(mat_path, tid, quote=snapshot_quote)
                 mat_lines = [
                     "---",
                     "type: source-material",
                     "area: world-historian",
                     f"thread_id: {_yaml_str(tid)}",
                     f"event_id: {_yaml_str(snapshot_quote.get('event_id'))}",
+                    f"quote_id: {_yaml_str(snapshot_quote.get('id'))}",
                     f"speaker: {_yaml_str(snapshot_quote.get('speaker'))}",
                     f"title: {_yaml_str(snapshot_quote.get('title'))}",
                     f"source_title: {_yaml_str(snapshot_quote.get('source_title'))}",
@@ -692,35 +743,31 @@ def sync_threads(
                     str(snapshot_quote.get("quote_text") or "").rstrip(),
                     "",
                 ]
-                if not _write_if_changed(mat_path, "\n".join(mat_lines)):
+                if not _write_if_changed(mat_path, "\n".join(mat_lines), material):
                     outcome["unchanged"].append(str(mat_path))
             previous = str(threads.get(tid) or "")
             rel = planned[tid]
             target = vault / rel
             marker = _thread_id_marker(tid)
-            previous_path = (vault / previous) if previous else None
-            source_path = target if target.exists() else (
-                previous_path
-                if previous_path is not None and previous_path.exists() else target)
-            existing = None
-            file_present = source_path.exists()
-            if file_present:
+            target_text = _read_projection(target, tid)
+            previous_path = vault / previous if previous and previous != rel else None
+            previous_text = None
+            if previous_path is not None:
                 try:
-                    existing = source_path.read_text(encoding="utf-8")
-                except UnicodeDecodeError:
-                    # A corrupt (non-UTF-8) note counts as lost annotations:
-                    # fall through to git recovery instead of aborting the
-                    # whole sync after the DB commit ("never raises" contract).
-                    existing = None
-            notes = None
-            if existing is not None and marker in existing:
-                notes = extract_manual_notes(existing)
-            if (notes is None or notes == "（无）") and file_present:
+                    previous_text = _read_projection(previous_path, tid)
+                except SyncError:
+                    pass  # A stale index must never authorize reading notes or removing a file.
+                if previous_text is not None and target_text is not None:
+                    raise SyncError(f"two projections for the same thread: {previous_path}, {target}")
+            existing = previous_text if previous_text is not None else target_text
+            notes = extract_manual_notes(existing) if existing else None
+            if not notes and existing is not None:
                 # The on-disk file lost its annotations (typical cause: a
                 # remotely-save conflict resolution pulled an older remote
                 # version over the local one). Fall back to the last git
                 # commit of this file before rendering, so reader notes are
                 # never silently dropped by a sync race.
+                source_path = previous_path if previous_path and previous_text is not None else target
                 git_notes = _git_committed_manual_notes(source_path, marker)
                 if git_notes:
                     notes = git_notes
@@ -731,25 +778,20 @@ def sync_threads(
             target.parent.mkdir(parents=True, exist_ok=True)
             if _write_if_changed(target, render_snapshot(
                 snapshot, synced_at, notes, thread_notes=thread_notes
-            )):
+            ), target_text):
                 outcome["written"].append(str(target))
             else:
                 outcome["unchanged"].append(str(target))
 
-            if previous and previous != rel:
-                old_path = vault / previous
-                if old_path.exists():
-                    try:
-                        old_text = old_path.read_text(encoding="utf-8")
-                    except UnicodeDecodeError:
-                        old_text = ""  # unverifiable: never delete a file we cannot read
-                    if marker in old_text:  # never delete a foreign file
-                        old_path.unlink()
-                        outcome["removed"].append(str(old_path))
+            if previous_path is not None and previous_text is not None:
+                if _read_projection(previous_path, tid) != previous_text:
+                    raise SyncError(f"previous note changed during sync: {previous_path}")
+                previous_path.unlink()
+                outcome["removed"].append(str(previous_path))
             if previous != rel:
                 threads[tid] = rel
                 dirty = True
-        except OSError as exc:
+        except (OSError, SyncError, UnicodeDecodeError) as exc:
             outcome["errors"].append(f"{tid}: {exc}")
 
     if dirty:
