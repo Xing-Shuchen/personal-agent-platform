@@ -13,6 +13,7 @@ coverage.
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -292,10 +293,28 @@ def _write_literary_file(target: Path, data: bytes, *, projection: dict[str, Any
             staged.unlink(missing_ok=True)
 
 
-def _publish_literary(prepared: dict[str, Any], state: Path, vault: Path | None, data: bytes) -> dict[str, Any] | None:
-    receipt = state.with_suffix(".json")
+def _same_summary(ticket: dict[str, Any], summary: dict[str, Any] | None) -> bool:
+    return (summary is not None and ticket.get("summary_hash") == summary["content_hash"]
+            and ticket.get("summary_revision") == summary["revision"])
+
+
+@contextmanager
+def _literary_transaction(state: Path, store: ArtifactStore):
     with state.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # ArtifactStore uses this reentrant lock for commits and invalidation.
+        # Keep it through publication. Read-only in-memory sources may omit it.
+        with getattr(store, "_lock", nullcontext)():
+            yield
+
+
+def _publish_literary(prepared: dict[str, Any], state: Path, vault: Path | None, data: bytes,
+                      store: ArtifactStore) -> dict[str, Any] | None:
+    receipt = state.with_suffix(".json")
+    with _literary_transaction(state, store):
+        key = prepared["summary_id"]
+        if not _same_summary(prepared, store.latest(key)) or store.is_stale(key):
+            return {"status": "not_ready", "reason": "canonical summary changed or became stale during rendering"}
         try:
             previous = json.loads(receipt.read_bytes())
         except (FileNotFoundError, ValueError):
@@ -555,32 +574,9 @@ def _prepare_summary(payload: dict[str, Any]) -> dict[str, Any]:
     return {"status": "ready", "input_text": "Create exactly one PeriodSummary JSON object for this sealed ContextPack. Do not add prose or use evidence outside it. summary_id and revision are fixed below.\n\n" + json.dumps({"context_pack": context, **prepared}, ensure_ascii=False), "metadata": metadata}
 
 
-def _prepare_literary(payload: dict[str, Any]) -> dict[str, Any]:
-    args = payload["args"]
-    if args.get("kind") != "week":
-        return {"status": "error", "error": "literary rendering currently supports week only"}
-    zone = args.get("timezone", os.environ.get("PERSONAL_HISTORIAN_TIMEZONE", "Asia/Shanghai"))
-    period = resolve_period("week", args.get("period", "previous"), zone)
-    summary_id = f"summary:week:{period.label}"
-    summary = _store().latest(summary_id)
-    if summary is None:
-        return {"status": "not_ready", "reason": f"canonical summary is missing: {summary_id}"}
-    if _store().is_stale(summary_id):
-        return {"status": "not_ready", "reason": f"canonical summary is stale: {summary_id}"}
-    literary_meta = _literary_path(summary_id).with_suffix(".json")
-    try:
-        previous_render = json.loads(literary_meta.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
-        previous_render = None
-    if isinstance(previous_render, dict) and previous_render.get("summary_hash") == summary["content_hash"]:
-        return {"status": "not_ready", "reason": "weekly literary render already committed for this summary revision"}
-    prepared = {
-        "kind": "literary", "summary_id": summary_id,
-        "summary_revision": summary["revision"], "summary_hash": summary["content_hash"],
-        "period": period.to_dict(),
-    }
+def _literary_properties(summary: dict[str, Any]) -> dict[str, Any]:
     period_data = summary["period"]
-    required_properties = {
+    return {
         "schema_version": 1,
         "week": period_data["label"],
         "type": "ethnography-weekly",
@@ -588,6 +584,34 @@ def _prepare_literary(payload: dict[str, Any]) -> dict[str, Any]:
         "period_start": period_data["start"][:10],
         "period_end": (datetime.fromisoformat(period_data["end_exclusive"]) - timedelta(days=1)).date().isoformat(),
     }
+
+
+def _prepare_literary(payload: dict[str, Any]) -> dict[str, Any]:
+    args = payload["args"]
+    if args.get("kind") != "week":
+        return {"status": "error", "error": "literary rendering currently supports week only"}
+    zone = args.get("timezone", os.environ.get("PERSONAL_HISTORIAN_TIMEZONE", "Asia/Shanghai"))
+    period = resolve_period("week", args.get("period", "previous"), zone)
+    summary_id = f"summary:week:{period.label}"
+    store = _store()
+    summary = store.latest(summary_id)
+    if summary is None:
+        return {"status": "not_ready", "reason": f"canonical summary is missing: {summary_id}"}
+    if store.is_stale(summary_id):
+        return {"status": "not_ready", "reason": f"canonical summary is stale: {summary_id}"}
+    literary_meta = _literary_path(summary_id).with_suffix(".json")
+    try:
+        previous_render = json.loads(literary_meta.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        previous_render = None
+    if isinstance(previous_render, dict) and _same_summary(previous_render, summary):
+        return {"status": "not_ready", "reason": "weekly literary render already committed for this summary revision"}
+    prepared = {
+        "kind": "literary", "summary_id": summary_id,
+        "summary_revision": summary["revision"], "summary_hash": summary["content_hash"],
+        "period": period.to_dict(),
+    }
+    required_properties = _literary_properties(summary)
     _prepared_path(payload["run_id"]).write_text(json.dumps(prepared, ensure_ascii=False), encoding="utf-8")
     return {
         "status": "ready",
@@ -746,63 +770,65 @@ def complete(payload: dict[str, Any]) -> dict[str, Any]:
             "error": result.error or result.status.value, "warnings": list(result.warnings)}
 
 
+def _literary_document(reply: str, summary: dict[str, Any]) -> str:
+    # Some capable models add a brief compliance acknowledgement before an
+    # otherwise valid document. Projection may discard that transport
+    # chatter, but it must never attempt to repair or rewrite the prose.
+    frontmatter_start = reply.find("---\n")
+    if frontmatter_start < 0:
+        raise ValueError("literary renderer must return YAML Properties")
+    document = reply[frontmatter_start:]
+    closing = document.find("\n---", 4)
+    if closing < 0:
+        raise ValueError("literary renderer returned unterminated YAML Properties")
+    properties = yaml.safe_load(document[4:closing])
+    if not isinstance(properties, dict):
+        raise ValueError("literary renderer Properties must be a mapping")
+    expected = _literary_properties(summary)
+    for key, value in expected.items():
+        actual = properties.get(key)
+        if hasattr(actual, "isoformat"):
+            actual = actual.isoformat()
+        if actual != value:
+            raise ValueError(f"literary renderer Property {key!r} must equal {value!r}")
+    index_keys = ("people", "projects", "topics", "artifacts", "phrases", "scenes", "threads")
+    for key in index_keys:
+        values = properties.get(key)
+        if not isinstance(values, list) or not all(isinstance(value, str) and value.strip() for value in values):
+            raise ValueError(f"literary renderer Property {key!r} must be a string list")
+    allowed = set(expected) | set(index_keys)
+    if set(properties) != allowed:
+        raise ValueError("literary renderer returned unknown or missing Properties")
+    body = document[closing + 4:].lstrip()
+    if not re.match(r"^# [^\S\n]*\S", body):
+        raise ValueError("literary renderer narrative must begin with a level-1 heading")
+    markdown = document.strip()
+    prose = re.sub(r"<!--.*?-->", "", body.partition("\n")[2], flags=re.DOTALL)
+    paragraphs = (line.strip() for line in prose.splitlines())
+    if ("```" in markdown or "~~~" in markdown or not any(
+            not re.match(r"^(?:#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|[|>!<])", line)
+            and any(char.isalpha() for char in line) for line in paragraphs)):
+        raise ValueError("literary renderer must include a narrative paragraph after the heading")
+    forbidden = ("event-card:", "thread-card:", "observation:", "## Basis", "**Status:**")
+    leaked = [token for token in forbidden if token in markdown]
+    if leaked:
+        raise ValueError("literary renderer exposed audit-layer material: " + ", ".join(leaked))
+    return markdown
+
+
 def _complete_literary(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         prepared = json.loads(_prepared_path(str(payload["run_id"])).read_text(encoding="utf-8"))
         reply = str(payload.get("model_reply", "")).strip()
-        # Some capable models add a brief compliance acknowledgement before an
-        # otherwise valid document. Projection may discard that transport
-        # chatter, but it must never attempt to repair or rewrite the prose.
-        frontmatter_start = reply.find("---\n")
-        if frontmatter_start < 0:
-            raise ValueError("literary renderer must return YAML Properties")
-        document = reply[frontmatter_start:]
-        closing = document.find("\n---", 4)
-        if closing < 0:
-            raise ValueError("literary renderer returned unterminated YAML Properties")
-        properties = yaml.safe_load(document[4:closing])
-        if not isinstance(properties, dict):
-            raise ValueError("literary renderer Properties must be a mapping")
-        summary = _store().latest(prepared["summary_id"])
-        if summary is None or summary.get("content_hash") != prepared["summary_hash"]:
+        store = _store()
+        summary = store.latest(prepared["summary_id"])
+        if not _same_summary(prepared, summary):
             return {"status": "not_ready", "reason": "canonical summary changed during rendering"}
-        period_data = summary["period"]
-        expected = {
-            "schema_version": 1,
-            "week": period_data["label"],
-            "type": "ethnography-weekly",
-            "status": summary["status"],
-            "period_start": period_data["start"][:10],
-            "period_end": (datetime.fromisoformat(period_data["end_exclusive"]) - timedelta(days=1)).date().isoformat(),
-        }
-        for key, value in expected.items():
-            actual = properties.get(key)
-            if hasattr(actual, "isoformat"):
-                actual = actual.isoformat()
-            if actual != value:
-                raise ValueError(f"literary renderer Property {key!r} must equal {value!r}")
-        index_keys = ("people", "projects", "topics", "artifacts", "phrases", "scenes", "threads")
-        for key in index_keys:
-            values = properties.get(key)
-            if not isinstance(values, list) or not all(isinstance(value, str) and value.strip() for value in values):
-                raise ValueError(f"literary renderer Property {key!r} must be a string list")
-        allowed = set(expected) | set(index_keys)
-        if set(properties) != allowed:
-            raise ValueError("literary renderer returned unknown or missing Properties")
-        body = document[closing + 4:].lstrip()
-        if not body.startswith("# "):
-            raise ValueError("literary renderer narrative must begin with a level-1 heading")
-        markdown = document.strip()
-        if "```" in markdown or len(markdown) < 200:
-            raise ValueError("literary renderer returned an empty or wrapped document")
-        forbidden = ("event-card:", "thread-card:", "observation:", "## Basis", "**Status:**")
-        leaked = [token for token in forbidden if token in markdown]
-        if leaked:
-            raise ValueError("literary renderer exposed audit-layer material: " + ", ".join(leaked))
+        markdown = _literary_document(reply, summary)
         state_target = _literary_path(prepared["summary_id"])
         period = resolve_period("week", prepared["period"]["label"], prepared["period"]["timezone"])
         vault_target = _obsidian_literary_path(period)
-        conflict = _publish_literary(prepared, state_target, vault_target, (markdown + "\n").encode())
+        conflict = _publish_literary(prepared, state_target, vault_target, (markdown + "\n").encode(), store)
         if conflict:
             return conflict
         return {

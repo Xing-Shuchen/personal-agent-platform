@@ -90,3 +90,63 @@ def test_weekly_first_render_never_claims_an_existing_file(weekly):
     assert note.read_bytes() == b"Handwritten original"
     assert result["failure_kind"] == "projection_conflict"
     assert Path(result["metadata"]["pending_path"]).is_file()
+
+
+def _prepare_reply(weekly, body="# 本周\n\n周五，我们终于完成了讨论。"):
+    adapter, summary = weekly
+    request = {"run_id": "preview", "skill": "historian-literary-renderer", "args": {"kind": "week"}}
+    ready = adapter.prepare(request)
+    assert ready["status"] == "ready"
+    props = yaml.safe_load(ready["input_text"].split("```yaml\n")[1].split("```")[0])
+    props.update({k: [] for k in ("people", "projects", "topics", "artifacts", "phrases", "scenes", "threads")})
+    return dict(request, model_reply=f"---\n{yaml.safe_dump(props)}---\n{body}")
+
+
+@pytest.mark.parametrize("body", ["", "  \n", "# Week 42", "# Week 42\n\n ## Second heading",
+                                  "# 本周\n\n<!-- 只有注释 -->", "# 本周\n\n---\n...", "# 本周\n- 项目"])
+def test_properties_and_headings_are_not_a_weekly_narrative(weekly, body):
+    adapter, _ = weekly
+    result = adapter.complete(_prepare_reply(weekly, body))
+    assert result["status"] == "error" and result["failure_kind"] == "model_output"
+    assert not list(adapter._state_dir().rglob("*.md"))
+
+
+def test_short_weekly_narrative_is_valid(weekly):
+    adapter, _ = weekly
+    result = adapter.complete(_prepare_reply(weekly))
+    assert result["status"] == "success"
+    assert "周五" in Path(result["metadata"]["literary_path"]).read_text()
+
+
+@pytest.mark.parametrize("change", ["stale", "revision", "hash", "missing"])
+def test_literary_commit_checks_freshness_under_the_canonical_lock(weekly, monkeypatch, change):
+    from contextlib import contextmanager
+
+    adapter, summary = weekly
+    request = _prepare_reply(weekly)
+    locked = False
+
+    @contextmanager
+    def transaction():
+        nonlocal locked
+        locked = True
+        try:
+            yield
+        finally:
+            locked = False
+
+    def latest(key):
+        if locked and change == "revision":
+            return dict(summary, revision=2)
+        if locked and change == "hash":
+            return dict(summary, content_hash="changed")
+        if locked and change == "missing":
+            return None
+        return summary
+
+    store = SimpleNamespace(latest=latest, is_stale=lambda key: locked and change == "stale", _lock=transaction)
+    monkeypatch.setattr(adapter, "_store", lambda: store)
+    assert adapter.complete(request)["status"] == "not_ready"
+    assert not locked
+    assert not list(adapter._state_dir().rglob("*.md"))
+    assert not list((adapter._state_dir() / "literary").glob("*.json"))
