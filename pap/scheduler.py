@@ -111,6 +111,8 @@ class DueJob:
     job: ProactiveJob
     slot: datetime
     jitter_minutes: int = 0
+    claim_id: str | None = None
+    claimed_monotonic: float = 0.0
 
     @property
     def key(self) -> str:
@@ -173,6 +175,75 @@ class TickResult:
     delivery: str
 
 
+def _retry_at(entry: dict[str, Any]) -> datetime | None:
+    """Apply the attempt budget to one slot, independently of any later one."""
+    attempts = int(entry.get("attempts", 0))
+    if entry.get("last_status") == "reserved":
+        reserved = _parse_time(entry.get("reserved_at"))
+        return reserved + RESERVATION_TTL if reserved and attempts < MAX_ATTEMPTS_PER_SLOT else None
+    if entry.get("last_status") != "failed" or entry.get("last_retryable") is not True:
+        return None
+    cap = (GATEWAY_RETRY_MAX_ATTEMPTS if entry.get("last_failure_class") == "gateway_unavailable"
+           else MAX_ATTEMPTS_PER_SLOT)
+    finished = _parse_time(entry.get("last_finished_at"))
+    return finished + RETRY_DELAY if finished and attempts < cap else None
+
+
+def _reserve_slot(due: DueJob, entry: dict[str, Any], now: datetime) -> None:
+    due.claim_id = secrets.token_hex(16)
+    due.claimed_monotonic = time.monotonic()
+    entry.update({
+        "last_slot": due.slot.isoformat(timespec="minutes"),
+        "last_jitter_minutes": due.jitter_minutes,
+        "dispatch_at": (due.slot + timedelta(minutes=due.jitter_minutes)).isoformat(timespec="minutes"),
+        "reserved_at": now.isoformat(timespec="seconds"),
+        "claim_id": due.claim_id, "last_status": "reserved", "last_run_id": None,
+        "attempts": int(entry.get("attempts", 0)) + 1,
+    })
+    for key in ("last_failure_kind", "last_failure_class", "last_retryable", "last_delivery",
+                "last_finished_at", "last_deliveries"):
+        entry.pop(key, None)
+
+
+def _owned_slot(state: dict[str, Any], due: DueJob) -> dict[str, Any] | None:
+    slot = due.slot.isoformat(timespec="minutes")
+    entry = state.get("jobs", {}).get(due.key, {})
+    if entry.get("last_slot") != slot:
+        entry = state.get("pending_slots", {}).get(due.key, {}).get(slot, {})
+    if (due.claim_id and entry.get("last_slot") == slot and entry.get("claim_id") == due.claim_id
+            and entry.get("last_status") == "reserved"):
+        return entry
+    return None
+
+
+def _begin_dispatch(path: Path, due: DueJob) -> bool:
+    # Waiting behind another job (or a delivery) can consume the lease.
+    # Use elapsed time so --now simulations do not mix clocks with the host.
+    with _locked_state(path) as state:
+        entry = _owned_slot(state, due)
+        elapsed = timedelta(seconds=max(0.0, time.monotonic() - due.claimed_monotonic))
+        if entry is None or elapsed >= RESERVATION_TTL:
+            return False
+        reserved = _parse_time(entry["reserved_at"])
+        entry["reserved_at"] = (reserved + elapsed).isoformat(timespec="seconds")
+        return True
+
+
+def _settle_slot(path: Path, due: DueJob, fields: dict[str, Any]) -> bool:
+    """Conditionally finish just this attempt. Old slots cannot update the job head."""
+    with _locked_state(path) as state:
+        entry = _owned_slot(state, due)
+        if entry is None:
+            return False
+        entry.update(fields)
+        if entry is state["jobs"][due.key]:
+            if entry["last_status"] == "success":
+                entry.pop("notify_signature", None)
+        elif _retry_at(entry) is None:
+            state["pending_slots"][due.key].pop(entry["last_slot"], None)
+        return True
+
+
 def due_jobs(
     root: Path,
     *,
@@ -180,7 +251,7 @@ def due_jobs(
     state_path: Path | None = None,
     reserve: bool = True,
 ) -> list[DueJob]:
-    """Find the latest unclaimed due slot per job, optionally reserving it."""
+    """Find new slots and outstanding retries, optionally reserving each attempt."""
     root = Path(root).resolve()
     now = (now or _now()).replace(second=0, microsecond=0)
     state_path = Path(state_path or root / DEFAULT_SCHEDULER_STATE)
@@ -222,81 +293,55 @@ def due_jobs(
                 key = f"{spec.name}/{job.name}"
                 entry = job_state.get(key, {})
                 previous_slot = _parse_time(entry.get("last_slot"))
-                previous_status = entry.get("last_status")
-                attempts = int(entry.get("attempts", 0))
-                retry_after = _parse_time(
-                    entry.get("reserved_at") if previous_status == "reserved"
-                    else entry.get("last_finished_at")
-                )
+                pending = state.setdefault("pending_slots", {}).setdefault(key, {})
                 jittered_due = _latest_jittered_due(
-                    job,
-                    job_key=key,
-                    start_exclusive=lower,
-                    now=now,
-                    seed=jitter_seed,
+                    job, job_key=key, start_exclusive=lower, now=now, seed=jitter_seed,
                 )
                 slot, jitter_minutes = jittered_due or (None, 0)
-                retry_due = False
-                if previous_slot is not None and retry_after is not None:
-                    if previous_status == "reserved":
-                        retry_due = (
-                            attempts < MAX_ATTEMPTS_PER_SLOT
-                            and now - retry_after >= RESERVATION_TTL
-                        )
-                    elif previous_status == "failed":
-                        retry_cap = (
-                            GATEWAY_RETRY_MAX_ATTEMPTS
-                            if entry.get("last_failure_class") == "gateway_unavailable"
-                            else MAX_ATTEMPTS_PER_SLOT
-                        )
-                        retry_due = (
-                            attempts < retry_cap
-                            # §34: only transient trouble is retried. Output the
-                            # Historian rejected fails the same way every time, so a
-                            # blind retry burns model calls and still fails.
-                            and entry.get("last_retryable") is True
-                            and now - retry_after >= RETRY_DELAY
-                        )
-                if retry_due and (slot is None or slot <= previous_slot):
-                    found.append(DueJob(spec=spec, job=job, slot=previous_slot))
+                if slot is not None and (previous_slot is None or previous_slot < slot):
+                    if previous_slot and (entry.get("last_status") == "reserved" or _retry_at(entry)):
+                        entry["last_slot"] = previous_slot.isoformat(timespec="minutes")
+                        pending[entry["last_slot"]] = entry
+                    latest = DueJob(spec=spec, job=job, slot=slot, jitter_minutes=jitter_minutes)
+                    found.append(latest)
+                    entry = {k: v for k, v in entry.items() if k == "notify_signature"}
                     if reserve:
-                        job_state[key] = {
-                            **entry,
-                            "reserved_at": now.isoformat(timespec="seconds"),
-                            "last_status": "reserved",
-                            "last_run_id": None,
-                            "attempts": attempts + 1,
-                        }
-                    continue
+                        paplog.event("pap.schedule.due", job={
+                            "id": key, "definition_version": "sha256:" + hashlib.sha256(spec.source_path.read_bytes()).hexdigest()
+                            if spec.source_path and spec.source_path.is_file() else None,
+                        }, agent={"id": spec.name}, attributes={
+                            "scheduled_for": slot.isoformat(), "due_at": now.isoformat(),
+                            "schedule_lag_ms": max(0, (now - slot).total_seconds() * 1000),
+                            "tracking_class": spec.proactive_class,
+                            "target_interval_s": _target_interval_seconds(job.schedule),
+                        })
+                        job_state[key] = entry
+                        _reserve_slot(latest, entry, now)
 
-                if slot is None:
-                    continue
-                last_slot = previous_slot
-                if last_slot is not None and last_slot >= slot:
-                    continue
-                found.append(DueJob(
-                    spec=spec,
-                    job=job,
-                    slot=slot,
-                    jitter_minutes=jitter_minutes,
-                ))
-                if reserve:
-                    # Only real ticks feed scheduler_health's due/dispatched
-                    # accounting; a dry-run preview must not inflate missed-run
-                    # statistics in the canonical ledger.
-                    paplog.event("pap.schedule.due", job={"id": key, "definition_version": "sha256:" + hashlib.sha256(spec.source_path.read_bytes()).hexdigest() if spec.source_path and spec.source_path.is_file() else None},
-                                 agent={"id": spec.name}, attributes={"scheduled_for": slot.isoformat(), "due_at": now.isoformat(), "schedule_lag_ms": max(0, (now-slot).total_seconds()*1000), "tracking_class": spec.proactive_class, "target_interval_s": _target_interval_seconds(job.schedule)})
-                if reserve:
-                    job_state[key] = {
-                        **entry,
-                        "last_slot": slot.isoformat(timespec="minutes"),
-                        "last_jitter_minutes": jitter_minutes,
-                        "dispatch_at": (slot + timedelta(minutes=jitter_minutes)).isoformat(timespec="minutes"),
-                        "reserved_at": now.isoformat(timespec="seconds"),
-                        "last_status": "reserved",
-                        "last_run_id": None,
-                        "attempts": 1,
-                    }
+                # New work comes first. Recover older failed/abandoned slots
+                # independently, even on a cadence shorter than the retry delay.
+                for attempt in [entry, *pending.values()]:
+                    retry_at = _retry_at(attempt)
+                    retry_slot = _parse_time(attempt.get("last_slot"))
+                    if retry_slot is None:
+                        continue
+                    reserved_at = _parse_time(attempt.get("reserved_at"))
+                    running = attempt.get("last_status") == "reserved"
+                    if running and reserved_at and now < reserved_at + RESERVATION_TTL:
+                        continue
+                    if attempt is not entry and (now - retry_slot > MAX_CATCHUP or retry_at is None):
+                        pending.pop(attempt["last_slot"], None)
+                        continue
+                    if running and reserved_at and retry_at is None:
+                        attempt.update(last_status="failed", last_failure_kind="claim-expired",
+                                       last_retryable=False, last_finished_at=now.isoformat(timespec="seconds"))
+                    if retry_at is None or retry_at > now:
+                        continue
+                    retry = DueJob(spec=spec, job=job, slot=retry_slot,
+                                   jitter_minutes=int(attempt.get("last_jitter_minutes", 0)))
+                    found.append(retry)
+                    if reserve:
+                        _reserve_slot(retry, attempt, now)
         if reserve:
             state["last_tick_at"] = now.isoformat(timespec="seconds")
             state["jobs"] = job_state
@@ -492,6 +537,8 @@ def _dispatch_due_job(
     sender: Callable[..., subprocess.CompletedProcess[str]] | None,
 ) -> TickResult:
     """Execute one reserved slot: invoke, deliver, and settle scheduler state."""
+    if not _begin_dispatch(state_path, due):
+        return TickResult(due.key, due.slot.isoformat(timespec="minutes"), None, "claim-lost")
     dispatched_at = _now()
     paplog.event("pap.schedule.dispatched", job={"id": due.key}, agent={"id": due.spec.name},
                  attributes={"scheduled_for": due.slot.isoformat(), "dispatched_at": dispatched_at.isoformat(), "jitter_minutes": due.jitter_minutes, "tracking_class": due.spec.proactive_class, "target_interval_s": _target_interval_seconds(due.job.schedule)})
@@ -507,6 +554,7 @@ def _dispatch_due_job(
             # one job filter follows the entire scheduler-to-run trace.
             "job_id": due.key,
             "job_name": due.job.name,
+            "claim_id": due.claim_id,
             "scheduled_for": due.slot.isoformat(),
             "dispatched_at": dispatched_at.isoformat(),
             "jitter_minutes": due.jitter_minutes,
@@ -518,6 +566,10 @@ def _dispatch_due_job(
         runner_backend=due.job.runner,
         command=due.job.command,
     )
+    if _owned_slot(load_json(state_path), due) is None:
+        append_jsonl(run_log, {"event": "run.delivery", "run_id": result.run_id,
+                               "delivery": "claim-lost", "claim_id": due.claim_id})
+        return TickResult(due.key, due.slot.isoformat(timespec="minutes"), result, "claim-lost")
     target = due.job.delivery_target or target
     channel = due.job.delivery_channel or None
     account = due.job.delivery_account or None
@@ -557,8 +609,8 @@ def _dispatch_due_job(
         reason = result.error.strip() or "未说明原因"
         signature = hashlib.sha256(f"{due.key}\n{reason}".encode("utf-8")).hexdigest()
         with _locked_state(state_path) as state:
-            entry = state.setdefault("jobs", {}).setdefault(due.key, {})
-            already_notified = entry.get("notify_signature") == signature
+            entry = _owned_slot(state, due)
+            already_notified = entry is not None and entry.get("notify_signature") == signature
         if already_notified:
             delivery = "notified"
         else:
@@ -570,7 +622,9 @@ def _dispatch_due_job(
                                  channel=notify["channel"], account=notify["account"], sender=sender)
             delivery = "notified" if sent == "sent" else "notify-failed"
             with _locked_state(state_path) as state:
-                state.setdefault("jobs", {}).setdefault(due.key, {})["notify_signature"] = signature
+                entry = _owned_slot(state, due)
+                if entry is not None and sent == "sent":
+                    entry["notify_signature"] = signature
     else:
         delivery = _deliver(result, due.job, target=target, channel=channel,
                             account=account, sender=sender)
@@ -582,10 +636,9 @@ def _dispatch_due_job(
         "run_id": result.run_id,
         "delivery": delivery,
         "delivery_target_configured": bool(target),
+        "claim_id": due.claim_id,
     })
-    with _locked_state(state_path) as state:
-        entry = state.setdefault("jobs", {}).setdefault(due.key, {})
-        entry.update({"last_run_id": result.run_id, "last_status": result.status,
+    _settle_slot(state_path, due, {"last_run_id": result.run_id, "last_status": result.status,
                       "last_failure_kind": getattr(result, "failure_kind", ""),
                       "last_failure_class": "gateway_unavailable"
                       if result.status == "failed" and gateway_unavailable(result.error) else "",
@@ -593,8 +646,6 @@ def _dispatch_due_job(
                       if result.status == "failed" else None,
                       "last_delivery": delivery,
                       "last_finished_at": _now().isoformat(timespec="seconds")})
-        if result.status == "success":
-            entry.pop("notify_signature", None)
     return TickResult(
         job_key=due.key,
         slot=due.slot.isoformat(timespec="minutes"),
@@ -613,11 +664,9 @@ def _settle_tick_error(
                  error={"type": type(exc).__name__, "message": str(exc)[:2000]},
                  attributes={"slot": due.slot.isoformat(timespec="minutes")})
     append_jsonl(run_log, {"event": "tick.job_error", "job": due.key,
-                           "slot": due.slot.isoformat(timespec="minutes"),
+                           "slot": due.slot.isoformat(timespec="minutes"), "claim_id": due.claim_id,
                            "error": f"{type(exc).__name__}: {exc}"[:1000]})
-    with _locked_state(state_path) as state:
-        entry = state.setdefault("jobs", {}).setdefault(due.key, {})
-        entry.update({"last_run_id": None, "last_status": "failed",
+    _settle_slot(state_path, due, {"last_run_id": None, "last_status": "failed",
                       "last_failure_kind": "tick-error", "last_retryable": False,
                       "last_delivery": "tick-error",
                       "last_finished_at": _now().isoformat(timespec="seconds")})
