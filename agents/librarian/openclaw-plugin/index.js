@@ -282,7 +282,17 @@ export async function startWorker(config, ownerId, mode = "physical", logger = n
       detached: true,
     });
     launched = await new Promise((done) => {
-      child.once("spawn", () => { child.unref(); done(true); });
+      child.once("spawn", () => {
+        child.once("exit", (code) => {
+          const state = ({ 0: "success", 1: "failed", 3: "partial_failure",
+            4: "review_required", 5: "already_running" })[code] ?? "aborted";
+          const message = `Librarian ${mode} worker completed: ${state}`;
+          if (code === 0 || code === 5) logger?.info?.(message);
+          else logger?.warn?.(message);
+        });
+        child.unref();
+        done(true);
+      });
       child.once("error", () => done(false));
     });
   } catch { launched = false; }

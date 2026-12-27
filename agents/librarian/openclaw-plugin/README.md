@@ -88,6 +88,13 @@ in OpenClaw config. Each source reports success or an error code in
 physical photo processing. The WeRead book list is explicit; adding books
 requires updating this config.
 
+The worker CLI emits a JSON array of details. Its exit codes are 0 for
+success or no work, 1 for failure, 2 for argument errors, 3 for mixed failure
+and progress, 4 for manual review, and 5 for a busy worker lock. Digital
+sync also records the aggregate status with the source details. The review
+bridge exposes `worker_result_status` per owner and mode separately from
+`worker_launch_status`. A successful launch alone gives no completion guarantee.
+
 A deleted source item with local corrections stays searchable until review.
 Use `pending_koodo_reconciliation` or `pending_weread_reconciliation` for the
 owner. A `conflict_type` of `deletion` identifies a removal. Pass the listed

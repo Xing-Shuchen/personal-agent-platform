@@ -848,3 +848,47 @@ def test_unchanged_batch_then_edits_and_issue_counts_notify_once_each(tmp_path, 
     marker.write_text(json.dumps({"batch_id": batch["id"], "sent_at": "2026-01-01T00:00:00Z"}))
     process()
     assert len(sent) == 6 and json.loads(marker.read_text())["digest"]
+
+
+@pytest.mark.parametrize(("results", "status", "code"), [
+    ([], "success", 0),
+    ([{"status": "processed"}], "success", 0),
+    ([{"status": "error"}, {"status": "already_running"}], "failed", 1),
+    ([{"status": "success"}, {"status": "error"}], "partial_failure", 3),
+    ([{"status": "partial"}], "review_required", 4),
+    ([{"status": "success", "counts": {"pending": 1}}], "review_required", 4),
+    ([{"status": "error", "code": "RECONCILIATION_REQUIRED"}], "review_required", 4),
+    ([{"status": "already_running"}], "already_running", 5),
+])
+def test_worker_exit_status_is_distinct_from_launch(tmp_path, monkeypatch, capsys, results, status, code):
+    import sys
+    from agents.librarian.runtime import worker
+    from agents.librarian.runtime.gateway_review import pending_extractions
+
+    monkeypatch.setattr(sys, "argv", ["worker", "--root", str(tmp_path), "--owner", "读者", "--physical-only"])
+    monkeypatch.setattr(worker, "run", lambda *args, **kwargs: results)
+    assert worker.main() == code
+    assert json.loads(capsys.readouterr().out) == results
+    with Library(tmp_path) as lib:
+        report = pending_extractions(lib, "读者")
+        assert report["worker_launch_status"] == []
+        item, = report["worker_result_status"]
+        assert (item["mode"], item["state"], item["exit_code"]) == ("physical", status, code)
+        assert pending_extractions(lib, "another")["worker_result_status"] == []
+
+
+def test_digital_worker_process_fails_with_structured_detail_when_source_unavailable(tmp_path):
+    import subprocess
+    import sys
+
+    result = subprocess.run([
+        sys.executable, "-m", "agents.librarian.runtime.worker",
+        "--root", str(tmp_path), "--owner", "reader", "--digital-only",
+        "--koodo-source-id", "test", "--koodo-books-db", str(tmp_path / "missing-books"),
+        "--koodo-notes-db", str(tmp_path / "missing-notes"),
+    ], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1
+    summary = json.loads((tmp_path / "digital-sync-status.json").read_text())
+    assert summary["status"] == "failed" and summary["exit_code"] == 1
+    assert summary["results"] == json.loads(result.stdout) == [
+        {"source": "koodo", "status": "error", "code": "UPSTREAM_UNAVAILABLE"}]

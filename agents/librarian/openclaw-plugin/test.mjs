@@ -626,3 +626,25 @@ test("review tool is read-only and owner-bound", async () => {
   assert.equal(librarianReviewTool(config, { ...trusted, requesterSenderId: "other" }, bridge), null);
   assert.equal(librarianReviewTool(config, { ...trusted, agentAccountId: "other" }, bridge), null);
 });
+
+
+test("a spawned worker reports its actual exit separately from launch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "librarian-exit-"));
+  let timer;
+  try {
+    const executable = join(dir, "synthetic");
+    await writeFile(executable, "#!/bin/sh\nexit 3\n", { mode: 0o700 });
+    const local = { ...config, stateRoot: dir, repoRoot: dir, python: executable };
+    let receive;
+    const completion = new Promise((resolve, reject) => {
+      receive = resolve;
+      timer = setTimeout(() => reject(new Error("worker did not report exit")), 5000);
+    });
+    const launched = await startWorker(local, "owner_fixture", "digital", { warn: receive });
+    assert.equal(launched.state, "spawned");
+    assert.equal(await completion, "Librarian digital worker completed: partial_failure");
+  } finally {
+    clearTimeout(timer);
+    await rm(dir, { recursive: true, force: true });
+  }
+});

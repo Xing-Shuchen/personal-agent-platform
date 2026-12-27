@@ -11,6 +11,7 @@ from pathlib import Path
 from .pipeline import _traces_for_capture, normalize
 from .store import Library, LibrarianError
 from .gateway_errors import write_error
+from .worker_status import EXIT_CODES, worker_status_key
 
 MAX_INPUT_BYTES = 8192
 
@@ -49,14 +50,14 @@ def intake_failures(root: Path, owner: str) -> list[dict]:
     return found[:10]
 
 
-def worker_launch_status(root: Path, owner: str) -> list[dict]:
-    """Last launcher outcome per worker mode; never implies batch completion."""
-    directory = root / "worker-launch-status"
+def _worker_status(root: Path, owner: str, *, completion: bool) -> list[dict]:
+    directory = root / ("worker-result-status" if completion else "worker-launch-status")
     if not directory.is_dir() or directory.is_symlink():
         return []
     found = []
-    for mode in ("physical", "digital"):
-        key = hashlib.sha256(json.dumps([owner, mode], separators=(",", ":")).encode()).hexdigest()
+    modes = ("physical", "digital", "combined") if completion else ("physical", "digital")
+    for mode in modes:
+        key = worker_status_key(owner, mode)
         path = directory / f"{key}.json"
         try:
             if path.is_symlink() or not path.is_file() or path.stat().st_size > 8192:
@@ -65,13 +66,22 @@ def worker_launch_status(root: Path, owner: str) -> list[dict]:
         except (OSError, UnicodeDecodeError, ValueError):
             continue
         if (not isinstance(item, dict) or item.get("owner_id") != owner or
-                item.get("mode") != mode or item.get("state") not in {"spawned", "failed"} or
+                item.get("mode") != mode or not isinstance(item.get("state"), str) or
                 not isinstance(item.get("updated_at"), str)):
             continue
-        found.append({"mode": mode, "state": item["state"],
-                      "code": "WORKER_SPAWN_FAILED" if item["state"] == "failed" else None,
-                      "updated_at": item["updated_at"]})
+        if completion:
+            if item["state"] in EXIT_CODES and item.get("exit_code") == EXIT_CODES[item["state"]]:
+                found.append({key: item[key] for key in ("mode", "state", "exit_code", "updated_at")})
+        elif item["state"] in {"spawned", "failed"}:
+            found.append({"mode": mode, "state": item["state"],
+                          "code": "WORKER_SPAWN_FAILED" if item["state"] == "failed" else None,
+                          "updated_at": item["updated_at"]})
     return found
+
+
+def worker_launch_status(root: Path, owner: str) -> list[dict]:
+    """Last launcher outcome per worker mode; never implies batch completion."""
+    return _worker_status(root, owner, completion=False)
 
 
 def capture_intake_status(lib: Library, owner: str) -> dict:
@@ -165,6 +175,7 @@ def pending_extractions(lib: Library, owner: str, capture_id: str | None = None)
         return {"pending": summaries, "more": len(pending) > 10,
                 "intake_failures": intake_failures(lib.root, owner),
                 "worker_launch_status": worker_launch_status(lib.root, owner),
+                "worker_result_status": _worker_status(lib.root, owner, completion=True),
                 "capture_intake": capture_intake_status(lib, owner)}
     if not pending:
         raise LibrarianError("OBJECT_NOT_FOUND", "no pending extraction for capture")

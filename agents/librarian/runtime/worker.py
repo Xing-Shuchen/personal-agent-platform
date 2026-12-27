@@ -30,6 +30,7 @@ from .pipeline import (process_capture, reconcile_extraction,
 from .store import Library, LibrarianError, _new, _now, _unknown_time
 from .koodo_native import sync_koodo_sqlite
 from .weread_native import fetch_weread_book, sync_weread_book
+from .worker_status import EXIT_CODES, worker_outcome, worker_status_key
 
 
 def _current(lib: Library, owner: str, model: str) -> list[dict]:
@@ -1007,8 +1008,10 @@ def _sync_digital(lib: Library, root: Path, owner: str, *,
                 results.append({"source": "weread", "status": "error",
                                 "code": error.code if isinstance(error, LibrarianError) else "SYNC_FAILED"})
     if koodo or weread:
+        status = worker_outcome(results)
         _atomic_write(root / "digital-sync-status.json", json.dumps(
-            {"completed_at": _now(), "results": results}, ensure_ascii=False).encode())
+            {"completed_at": _now(), "status": status, "exit_code": EXIT_CODES[status],
+             "results": results}, ensure_ascii=False).encode())
     return results
 
 
@@ -1332,7 +1335,7 @@ def run(root: Path, vault: Path | None, owner: str, *,
     return results
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--vault", type=Path)
@@ -1354,12 +1357,20 @@ def main() -> None:
         parser.error("Koodo source ID and both database paths are required together")
     if (any(value is not None for value in weread_args[:2]) or weread_args[2]) and not all(weread_args):
         parser.error("WeRead source ID, plugin data and book IDs are required together")
-    print(json.dumps(run(args.root, args.vault, args.owner, vision_model=args.vision_model,
-                         koodo=koodo_args if all(koodo_args) else None,
-                         weread=weread_args if all(weread_args) else None,
-                         physical_only=args.physical_only, digital_only=args.digital_only),
-                     ensure_ascii=False))
+    results = run(args.root, args.vault, args.owner, vision_model=args.vision_model,
+                  koodo=koodo_args if all(koodo_args) else None,
+                  weread=weread_args if all(weread_args) else None,
+                  physical_only=args.physical_only, digital_only=args.digital_only)
+    status = worker_outcome(results)
+    code = EXIT_CODES[status]
+    mode = "physical" if args.physical_only else "digital" if args.digital_only else "combined"
+    key = worker_status_key(args.owner, mode)
+    _atomic_write(args.root / "worker-result-status" / f"{key}.json", json.dumps({
+        "owner_id": args.owner, "mode": mode, "state": status,
+        "exit_code": code, "updated_at": _now()}).encode())
+    print(json.dumps(results, ensure_ascii=False))
+    return code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
