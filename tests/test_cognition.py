@@ -272,3 +272,89 @@ def test_legacy_merged_quote_identity_recovers_both_paths_on_rebuild(tmp_path, m
         assert idx.build(vault)["skipped"] == 2
     finally:
         idx.close()
+
+
+@pytest.mark.parametrize(("path", "text", "reason"), [
+    ("Clippings/b.md", "External report awaiting verification. " * 5, "unverified_source"),
+    ("other/b.md", "short note", "insufficient_body"),
+    ("other/b.md", "A separate project note about loading data and recording changes. " * 4, "duplicate_content"),
+])
+def test_empty_qualified_set_stays_empty_and_reports_exclusion(tmp_path, monkeypatch, path, text, reason):
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    vault = tmp_path / "vault"
+    write(vault, "1Project/a.md", "A separate project note about loading data and recording changes. " * 4)
+    write(vault, path, text)
+    idx = Index(tmp_path / "index.db")
+    try:
+        idx.build(vault)
+        pack = idx.shadow_pack("serendipity", "empty")
+        assert pack["excluded"][reason] == 1
+        assert not pack["candidates"] and not pack["seeds"]
+        summary = pack["retrieval_summary"]
+        assert summary["silence_class"] == "HARD_FILTER_STARVATION"
+        assert summary["dominant_exclusion"] == reason
+        assert summary["hard_filtered_count"] == 1 and summary["llm_candidate_count"] == 0
+        assert not json.loads(idx.db.execute("SELECT metadata_json FROM retrieval_runs").fetchone()[0])["candidate_records"]
+    finally:
+        idx.close()
+
+
+@pytest.mark.parametrize("agent", ["serendipity", "intelligence"])
+@pytest.mark.parametrize("block", ["cooldown", "delivered"])
+def test_qualified_exploration_cannot_revive_a_blocked_pair(tmp_path, monkeypatch, agent, block):
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    vault = tmp_path / "vault"
+    write(vault, "1Project/a.md", "greenhouse pollination airflow daylight cultivation " * 4)
+    write(vault, "2Area/41 新闻及事件/b.md",
+          "---\nthread_id: t\n---\n" + "railway hillside carriage telephone station " * 4)
+    idx = Index(tmp_path / "index.db")
+    try:
+        idx.build(vault)
+        key = "candidates" if agent == "serendipity" else "matches"
+        current, = idx.shadow_pack(agent, "initial")[key]
+        assert len(current["family_ids"]) == 2 and "explore" in current["retrieval"]["channels"]
+        if block == "cooldown":
+            for i in range(2):
+                idx.record_rejection(
+                    run_id=f"reject-{i}", agent=agent, candidate_id=current["candidate_id"],
+                    evidence_ids=[current["left_evidence_id"], current["right_evidence_id"]],
+                    family_ids=current["family_ids"], recall_channels=current["retrieval"]["channels"],
+                    reason_code="OBVIOUS_CONNECTION",
+                )
+        else:
+            idx.complete_retrieval(run_id="initial", agent=agent, decisions=[
+                {"candidate_id": current["candidate_id"], "status": "delivered"}
+            ])
+        after = idx.shadow_pack(agent, "after")
+        assert after[key] == []
+        reason = "cooldown" if block == "cooldown" else "duplicate"
+        assert after["excluded"][reason] == 1
+        assert after["retrieval_summary"]["dominant_exclusion"] == reason
+    finally:
+        idx.close()
+
+
+def test_exploration_reserve_uses_only_full_qualified_candidates(tmp_path, monkeypatch):
+    from pap import cognition
+
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "1")
+    monkeypatch.setattr(cognition, "embedding", lambda _: (cognition.TRANSFORMER_MODEL_ID, [1.0, 0.0]))
+    vault = tmp_path / "vault"
+    write(vault, "1Project/a.md", "greenhouse pollination airflow daylight cultivation " * 4)
+    write(vault, "Clippings/raw.md", "unverified press clippings commercial vehicles " * 5)
+    write(vault, "2Area/41 新闻及事件/b.md",
+          "---\nthread_id: t\n---\n" + "railway hillside carriage telephone station " * 4)
+    idx = Index(tmp_path / "index.db")
+    try:
+        idx.build(vault)
+        result = idx.shadow_pack("serendipity", "mixed")
+        assert result["excluded"]["unverified_source"] == 1
+        candidate, = result["candidates"]
+        assert candidate["strategy"] == "exploration"
+        assert candidate["right"]["source_type"] == "world_historian_thread"
+        assert len(candidate["family_ids"]) == 2
+        assert {"explore", "semantic"} <= set(candidate["retrieval"]["channels"])
+        match, = idx.shadow_pack("intelligence", "matched")["matches"]
+        assert match["retrieval"]["features"]["semantic_similarity"] == pytest.approx(1)
+    finally:
+        idx.close()

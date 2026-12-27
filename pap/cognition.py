@@ -17,10 +17,10 @@ import random
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from paplog import observe as paplog
-from pap.retrieval import (TRANSFORMER_MODEL_ID, cosine, embedding, hard_filter, pair_features, pair_family_key,
+from pap.retrieval import (TRANSFORMER_MODEL_ID, PairFeatures, cosine, embedding, hard_filter, pair_features, pair_family_key,
                             rank_score, select_stratified, time_bucket as _time_bucket,
                             terms as retrieval_terms, cooldown_active,
                             update_cooldown)
@@ -610,13 +610,48 @@ class Index:
                 self.db.execute("INSERT INTO evidence_family_state(family_id,last_llm_seen_at,llm_seen_count,updated_at) VALUES(?,?,?,?) ON CONFLICT(family_id) DO UPDATE SET last_llm_seen_at=excluded.last_llm_seen_at,llm_seen_count=evidence_family_state.llm_seen_count+1,updated_at=excluded.updated_at", (family, now(), 1, now()))
             status = str(decision.get("status") or decision.get("decision") or "").lower()
             if status in {"accepted", "accept", "delivered"}:
-                accepted += 1; self.record_positive(family_ids=families, pair_key=candidate.get("pair_key"))
+                if status == "delivered" and candidate.get("pair_key"):
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO delivered_connections(pair_key, observed_at, metadata_json) "
+                        "VALUES (?, ?, ?)",
+                        (candidate["pair_key"], now(), json.dumps({"run_id": run_id, "agent": agent})),
+                    )
+                accepted += 1
+                self.record_positive(family_ids=families, pair_key=candidate.get("pair_key"))
             else:
                 rejected += 1
                 self.record_rejection(run_id=run_id, agent=agent, candidate_id=candidate_id, evidence_ids=[candidate.get("left_evidence_id"), candidate.get("right_evidence_id")], family_ids=families, recall_channels=candidate.get("retrieval", {}).get("channels", []), reason_code=str(decision.get("reason_code") or "MODEL_REJECT_OTHER"), anchor_refs=decision.get("anchor_refs", []))
         metadata.update({"model_seen_count": seen, "model_accepted_count": accepted, "model_rejected_count": rejected, "completed_at": now()})
         self.db.execute("UPDATE retrieval_runs SET metadata_json=? WHERE retrieval_run_id=?", (json.dumps(metadata, ensure_ascii=False), run_id)); self.db.commit()
         return {"seen": seen, "accepted": accepted, "rejected": rejected}
+
+    def _qualified_pair(
+        self, left: sqlite3.Row, right: sqlite3.Row, features: PairFeatures,
+        seen: set[str], excluded: dict[str, int],
+    ) -> str | None:
+        """Apply the same eligibility rules to ordinary and exploratory recall."""
+        channels = features.recall_channels
+        key = pair_family_key(left["evidence_family_id"], right["evidence_family_id"], channels[0])
+        flags = self.retrieval_flags()
+        reason = hard_filter(left, right, features) if flags["candidate_retrieval_hard_filter_enabled"] else None
+        if not reason and (key in seen or self.db.execute(
+            "SELECT 1 FROM delivered_connections WHERE pair_key=?", (key,),
+        ).fetchone()):
+            reason = "DUPLICATE"
+        if not reason and flags["candidate_retrieval_cooldown_enabled"]:
+            # Only an independent channel can override a channel-specific
+            # cooldown. The original channel cannot override itself.
+            active = any(cooldown_active(r[0]) for r in self.db.execute(
+                "SELECT cooldown_until FROM cooldown_state WHERE scope_kind='pair_family' AND scope_key=?",
+                (key,),
+            ))
+            if active and not ({"semantic", "entity"} & set(channels[1:])):
+                reason = "COOLDOWN"
+        if reason:
+            excluded[reason.lower()] = excluded.get(reason.lower(), 0) + 1
+            return None
+        seen.add(key)
+        return key
 
     def _pair_candidates(self, run_id: str, count: int = 8) -> tuple[list[dict[str, Any]], dict[str, int], str]:
         generation = self.complete_generation()
@@ -632,7 +667,6 @@ class Index:
         seen: set[str] = set()
         for left in self_rows[:70]:
             lt = _terms(left["heading_path"] + " " + left["text"][:1600])
-            if not lt: continue
             for right in other_rows[:120]:
                 if left["evidence_family_id"] == right["evidence_family_id"]: excluded["same_family"] += 1; continue
                 rt = retrieval_terms(right["heading_path"] + " " + right["text"][:1600]); shared = sorted(lt & rt)
@@ -667,18 +701,9 @@ class Index:
                 ldates=json.loads(left["timestamps_json"]); rdates=json.loads(right["timestamps_json"])
                 if strategy == "lexical_fts" and ldates.get("recorded_at") and rdates.get("recorded_at"): strategy = "temporal_recurrence"
                 features = pair_features(left, right, channels=channels, semantic_similarity=semantic_similarity, exploration_bonus=1.0 if "explore" in channels else 0.0)
-                pair_base_key = pair_family_key(left["evidence_family_id"], right["evidence_family_id"], channels[0])
-                active_pair = cooldown_enabled and any(cooldown_active(r["cooldown_until"]) for r in self.db.execute("SELECT cooldown_until FROM cooldown_state WHERE scope_kind='pair_family' AND scope_key=?", (pair_base_key,)))
-                if active_pair and not ({"semantic", "entity"} & set(channels)):
-                    excluded["cooldown"] = excluded.get("cooldown", 0) + 1
+                key = self._qualified_pair(left, right, features, seen, excluded)
+                if key is None:
                     continue
-                reason = hard_filter(left, right, features) if self.retrieval_flags()["candidate_retrieval_hard_filter_enabled"] else None
-                if reason:
-                    excluded[reason.lower()] = excluded.get(reason.lower(), 0) + 1
-                    continue
-                key = pair_family_key(left["evidence_family_id"], right["evidence_family_id"], "lexical" if "lexical" in channels else channels[0])
-                if key in seen or self.db.execute("SELECT 1 FROM delivered_connections WHERE pair_key=?", (key,)).fetchone(): excluded["duplicate"] += 1; continue
-                seen.add(key)
                 candidates.append({"candidate_id":"cand_" + key[:16],"pair_key":key,"family_ids":[left["evidence_family_id"], right["evidence_family_id"]],"left_evidence_id":left["evidence_id"],"right_evidence_id":right["evidence_id"],"left":{"source_type":left["source_type"],"voice":left["voice"],"timestamps":json.loads(left["timestamps_json"])},"right":{"source_type":right["source_type"],"voice":right["voice"],"timestamps":json.loads(right["timestamps_json"])},"strategy":strategy,"reason_features":{"shared_terms":shared[:8],"shared_entity_candidates":shared[:4],"domain_distance":not same_domain, **features.as_dict()},"retrieval":{"channels":channels,"fused_score":rank_score(features),"features":features.as_dict(),"strata":{"time_a": _time_bucket(left), "time_b": _time_bucket(right), "domain_a": left["source_path"].split("/",1)[0], "domain_b": right["source_path"].split("/",1)[0], "source_type_a": left["source_type"], "source_type_b": right["source_type"]}},"strategy_local_scores":{"overlap":len(shared),"random_tiebreak":rng.random()}})
         ranked = sorted(candidates, key=lambda item: (-item["retrieval"]["fused_score"], item["strategy_local_scores"]["random_tiebreak"], item["candidate_id"]))
         selected: list[dict[str, Any]] = []
@@ -691,16 +716,9 @@ class Index:
             if any(family_counts.get(f, 0) >= 2 for f in item["family_ids"]): continue
             selected.append(item)
             for family in item["family_ids"]: family_counts[family] = family_counts.get(family, 0) + 1
-        if selected:
-            return selected, excluded, seed
-        # A controlled random leap remains provenance-qualified, bounded, and
-        # replayable. It is a candidate only; it never becomes an insight itself.
-        if self_rows and other_rows and len(candidates) < count:
-            left, right = self_rows[0], other_rows[0]
-            key=digest("leap|"+left["evidence_family_id"]+"|"+right["evidence_family_id"])
-            if key not in seen:
-                candidates.append({"candidate_id":"cand_"+key[:16],"pair_key":key,"left_evidence_id":left["evidence_id"],"right_evidence_id":right["evidence_id"],"strategy":"controlled_random_leap","reason_features":{"seeded":True,"domain_distance":left["source_path"].split("/",1)[0] != right["source_path"].split("/",1)[0]},"strategy_local_scores":{"random_tiebreak":rng.random()}})
-        return candidates, excluded, seed
+        # The exploration reserve is sampled from qualified pairs above.
+        # An empty result is meaningful and must survive into the context pack.
+        return selected, excluded, seed
 
     def shadow_pack(self, kind: str, run_id: str | None = None) -> dict[str, Any]:
         """Build, persist, and audit a non-production ContextPack; never calls a model."""
@@ -708,29 +726,45 @@ class Index:
         generation = self.complete_generation()
         if generation is None: raise ValueError("index has no COMPLETE generation")
         run_id = run_id or f"shadow_{kind}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        candidates, excluded, seed = self._pair_candidates(run_id, 8 if kind == "serendipity" else 10)
         if kind == "serendipity":
+            candidates, excluded, seed = self._pair_candidates(run_id, 8)
             eligible = self.db.execute("SELECT count(*) FROM evidence_units WHERE active=1 AND retrieval_only=0").fetchone()[0]
             families = self.db.execute("SELECT count(DISTINCT evidence_family_id) FROM evidence_units WHERE active=1 AND retrieval_only=0").fetchone()[0]
             pack: dict[str, Any] = {"schema":"serendipity.context-pack.v1","run_id":run_id,"index_generation":generation,"rng_seed":"sha256:"+seed,"window":{"mode":"index-current"},"budget":{"initial_tokens":8000,"max_expansions":4,"max_expansion_tokens":1200,"max_total_tool_tokens":5000,"final_tokens":1200},"seeds":sorted({x["left_evidence_id"] for x in candidates})[:6],"candidates":candidates[:8],"excluded":excluded,"retrieval_summary":{"eligible_evidence_count":eligible,"eligible_family_count":families,"seed_count":len(set(x["left_evidence_id"] for x in candidates)),"raw_pair_count":sum(excluded.values()) + len(candidates),"hard_filtered_count":sum(v for k,v in excluded.items() if k in {"title_only","structure_only","template_only","insufficient_body","stopword_only_collision","duplicate_content","same_family_trivial","same_topic_no_mechanism_delta","unverified_source"}),"llm_candidate_count":len(candidates[:8]),"embedding_degraded":not self.retrieval_flags()["candidate_retrieval_embeddings_enabled"],"silence_class":"NORMAL_SILENCE" if candidates else "HARD_FILTER_STARVATION","flags":self.retrieval_flags()},"versions":{"schema":SCHEMA_VERSION,"segmenter":SEGMENTER_VERSION,"retrieval_policy":"v0.6","embedding":self._embedding_model()}}
         else:
+            seed = digest(f"{run_id}:{generation}:retrieval-v1")
             worlds = [r for r in self._candidate_rows("system") if r["assertion_kind"] in {"claim","question","summary"}]
             targets = [r for r in self._candidate_rows("self") if r["assertion_kind"] in {"belief","decision","question","interpretation","observation"} and not r["already_synthesized"]]
             worlds = list(select_stratified(worlds, seed=seed + ":world", limit=32, state=self._family_state()))
             targets = list(select_stratified(targets, seed=seed + ":personal", limit=24, state=self._family_state()))
-            matches=[]
-            intelligence_excluded = dict(excluded)
+            self._mark_explored(worlds + targets, now())
+            matches = []
+            excluded = {}
+            seen: set[str] = set()
             for world in worlds:
                 for personal in targets:
-                    features = pair_features(world, personal, channels=("semantic", "explore"), exploration_bonus=1.0)
-                    reason = hard_filter(world, personal, features)
-                    if reason:
-                        intelligence_excluded[reason.lower()] = intelligence_excluded.get(reason.lower(), 0) + 1
+                    similarity = cosine(self._embedding(world["evidence_id"]) or [],
+                                        self._embedding(personal["evidence_id"]) or [])
+                    channels = ["semantic", "explore"] if similarity >= 0.12 else ["explore"]
+                    features = pair_features(world, personal, channels=channels, semantic_similarity=similarity,
+                                             exploration_bonus=1.0)
+                    key = self._qualified_pair(world, personal, features, seen, excluded)
+                    if key is None:
                         continue
                     relation = {"question":"answers_question", "belief":"updates_belief", "decision":"changes_decision_input", "interpretation":"updates_belief", "observation":"changes_project_assumption"}.get(personal["assertion_kind"], "closes_uncertainty")
                     shared=sorted(retrieval_terms(world["text"]) & retrieval_terms(personal["text"]))
-                    matches.append({"candidate_id":"cand_" + digest(world["evidence_id"] + "|" + personal["evidence_id"])[:16],"pair_key":pair_family_key(world["evidence_family_id"], personal["evidence_family_id"], "semantic"),"family_ids":[world["evidence_family_id"], personal["evidence_family_id"]],"left_evidence_id":world["evidence_id"],"right_evidence_id":personal["evidence_id"],"world_evidence_id":world["evidence_id"],"personal_evidence_id":personal["evidence_id"],"match_reason":{"shared_terms":shared[:8],"retrieval_channels":["semantic","explore"]},"relation_type":relation,"possible_update_type":relation,"urgency":"unknown","retrieval":{"channels":features.recall_channels,"fused_score":rank_score(features, profile="intelligence"),"features":features.as_dict()}})
-            pack={"schema":"intelligence.context-pack.v1","run_id":run_id,"index_generation":generation,"world_watermark":None,"budget":{"initial_tokens":6000,"max_expansions":3,"max_expansion_tokens":1200,"max_total_tool_tokens":4000},"world_deltas":[r["evidence_id"] for r in worlds[:10]],"personal_match_targets":[r["evidence_id"] for r in targets[:6]],"matches":matches[:10],"excluded":intelligence_excluded,"retrieval_summary":{"eligible_world_evidence":len(worlds),"eligible_personal_hooks":len(targets),"raw_pair_count":len(worlds)*len(targets),"llm_candidate_count":len(matches[:10]),"embedding_degraded":not self.retrieval_flags()["candidate_retrieval_embeddings_enabled"],"flags":self.retrieval_flags()},"versions":{"schema":SCHEMA_VERSION,"segmenter":SEGMENTER_VERSION,"retrieval_policy":"v0.6","embedding":self._embedding_model()}}
+                    matches.append({"candidate_id":"cand_" + digest(world["evidence_id"] + "|" + personal["evidence_id"])[:16],"pair_key":key,"family_ids":[world["evidence_family_id"], personal["evidence_family_id"]],"left_evidence_id":world["evidence_id"],"right_evidence_id":personal["evidence_id"],"world_evidence_id":world["evidence_id"],"personal_evidence_id":personal["evidence_id"],"match_reason":{"shared_terms":shared[:8],"retrieval_channels":channels},"relation_type":relation,"possible_update_type":relation,"urgency":"unknown","retrieval":{"channels":features.recall_channels,"fused_score":rank_score(features, profile="intelligence"),"features":features.as_dict()}})
+            pack={"schema":"intelligence.context-pack.v1","run_id":run_id,"index_generation":generation,"world_watermark":None,"budget":{"initial_tokens":6000,"max_expansions":3,"max_expansion_tokens":1200,"max_total_tool_tokens":4000},"world_deltas":[r["evidence_id"] for r in worlds[:10]],"personal_match_targets":[r["evidence_id"] for r in targets[:6]],"matches":matches[:10],"excluded":excluded,"retrieval_summary":{"eligible_world_evidence":len(worlds),"eligible_personal_hooks":len(targets),"raw_pair_count":len(worlds)*len(targets),"llm_candidate_count":len(matches[:10]),"embedding_degraded":not self.retrieval_flags()["candidate_retrieval_embeddings_enabled"],"flags":self.retrieval_flags()},"versions":{"schema":SCHEMA_VERSION,"segmenter":SEGMENTER_VERSION,"retrieval_policy":"v0.6","embedding":self._embedding_model()}}
+        summary = pack["retrieval_summary"]
+        if not summary["llm_candidate_count"]:
+            dominant = max((k for k, v in excluded.items() if v), key=excluded.get, default=None)
+            summary["dominant_exclusion"] = dominant
+            if dominant == "cooldown":
+                summary["silence_class"] = "COOLDOWN_STARVATION"
+            elif dominant:
+                summary["silence_class"] = "HARD_FILTER_STARVATION"
+            else:
+                summary["silence_class"] = "NO_ELIGIBLE_EVIDENCE"
         ids = set(pack.get("seeds", [])) | {v for item in pack.get("candidates", []) for v in (item["left_evidence_id"], item["right_evidence_id"])} | set(pack.get("world_deltas", [])) | set(pack.get("personal_match_targets", []))
         if ids:
             placeholders=",".join("?" for _ in ids)
