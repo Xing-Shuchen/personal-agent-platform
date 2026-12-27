@@ -210,7 +210,7 @@ def _cmd_tick(args: argparse.Namespace) -> int:
     now = None
     if args.now:
         try:
-            now = datetime.fromisoformat(args.now)
+            now = datetime.fromisoformat(args.now.replace("Z", "+00:00"))
             if now.tzinfo is None:
                 now = now.astimezone()
         except ValueError as exc:

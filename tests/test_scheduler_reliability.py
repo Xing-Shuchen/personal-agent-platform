@@ -447,3 +447,20 @@ def test_unknown_reminder_does_not_repeat_for_the_same_reason(tmp_path, monkeypa
                      "--root", str(tmp_path)]) == 0
     assert not scheduler.tick(tmp_path, now=NOW + timedelta(minutes=2), sender=send).failed
     assert len(sent) == 1
+
+
+def test_tick_accepts_utc_suffix_for_both_cli_time_and_stored_slots(tmp_path, monkeypatch):
+    platform(tmp_path, schedule="0 10 * * *")
+    calls = []
+    def invoke(**kwargs):
+        calls.append(kwargs["trigger"]["job_id"])
+        return done("utc")
+    monkeypatch.setattr(scheduler, "invoke", invoke)
+    args = ["tick", "--root", str(tmp_path), "--now", "2026-10-02T10:00:00Z"]
+    assert cli.main(args) == 0
+    path = tmp_path / scheduler.DEFAULT_SCHEDULER_STATE
+    data = state(tmp_path)
+    data["jobs"][KEY]["last_slot"] = "2026-10-02T10:00:00Z"
+    path.write_text(json.dumps(data))
+    assert cli.main(args) == 0
+    assert calls == [KEY]

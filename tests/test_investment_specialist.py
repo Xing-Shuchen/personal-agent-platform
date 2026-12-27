@@ -1571,3 +1571,12 @@ def test_consensus_orders_by_utc_and_handles_missing_publication_dates():
     c = dict(a, doc_id="c", published_at="2024-09-04T01:30:00Z")
     assert cd_mod.pick_baseline(focus, [a, b, c], 2028, now=now)["basis"] == "b"
     assert cd_mod.pick_baseline({"institution": "甲"}, [a, b, c], 2028, now=now)["basis"] == "c"
+
+
+def test_zulu_publication_wins_over_a_later_local_ingest_time():
+    focus = {"published_at": "2024-09-04T00:00:00Z", "created_at": "2026-09-04T08:00:00+08:00"}
+    assert cd_mod.effective_time(focus) == datetime(2024, 9, 4, tzinfo=timezone.utc)
+    before = dict(doc_id="before", fy1_year=2027, fy1_eps_est=1,
+                  published_at="2024-09-03T23:59:59Z")
+    after = dict(before, doc_id="after", published_at="2026-09-03T10:00:00+00:00", fy1_eps_est=99)
+    assert cd_mod.pick_baseline(focus, [before, after], 2027)["eps"] == 1

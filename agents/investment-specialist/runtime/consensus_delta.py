@@ -85,7 +85,7 @@ def jaccard(a: Iterable[str], b: Iterable[str]) -> float:
 def _parse_ts(value: Any) -> datetime | None:
     try:
         if isinstance(value, str):
-            value = datetime.fromisoformat(value)
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if not isinstance(value, datetime):
             return None
         if value.tzinfo is None:
