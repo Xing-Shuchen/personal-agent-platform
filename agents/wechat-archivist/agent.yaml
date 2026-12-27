@@ -23,6 +23,7 @@ spec:
         delivery: local
   state:
     private:
+      - archive.sqlite
       - messages.jsonl
       - checkpoint.json
       - run-log.jsonl

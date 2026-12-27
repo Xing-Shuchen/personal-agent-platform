@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import csv
 import fcntl
 import hashlib
 import json
@@ -11,16 +10,17 @@ import os
 import sqlite3
 import subprocess
 import tempfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+
+from archive_store import Archive
 
 ROOT = Path(os.environ.get("PAP_ROOT", str(Path(__file__).resolve().parents[3])))
 STATE = Path(os.environ.get("PAP_AGENT_STATE_DIR", str(ROOT / "var" / "wechat-archivist")))
 DBROOT = Path(os.environ.get("WECHAT_DBROOT", ""))
 KEYS = Path(os.environ.get("WECHAT_KEYS", ""))
 TOOL = ROOT / "agents" / "wechat-archivist" / "runtime" / "wcdb_key_tool.py"
-MSG_ARCHIVE = STATE / "messages.jsonl"
-CHECKPOINT = STATE / "checkpoint.json"
 RUNLOG = STATE / "run-log.jsonl"
 
 
@@ -44,8 +44,10 @@ def main() -> int:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         started = now()
         try:
-            checkpoint = json.loads(CHECKPOINT.read_text(encoding="utf-8")) if CHECKPOINT.exists() else {}
-            with tempfile.TemporaryDirectory(prefix="wechat-incremental-", dir=STATE) as tmp:
+            source_id = hashlib.sha256(os.fsencode(DBROOT.resolve())).hexdigest()
+            with closing(Archive(STATE, source_id)) as archive, tempfile.TemporaryDirectory(
+                    prefix="wechat-incremental-", dir=STATE) as tmp:
+                checkpoint = archive.watermarks()
                 subprocess.run([
                     "python3", str(TOOL), "decrypt", "--db-dir", str(DBROOT),
                     "--keys", str(KEYS), "--output", tmp,
@@ -67,20 +69,10 @@ def main() -> int:
                                 if isinstance(value, bytes):
                                     record[key] = {"encoding": "base64", "data": base64.b64encode(value).decode("ascii")}
                             new_rows.append(record)
-                    with MSG_ARCHIVE.open("a", encoding="utf-8") as archive:
-                        for record in new_rows:
-                            archive.write(json.dumps(record, ensure_ascii=False) + "\n")
-                        archive.flush()
-                        os.fsync(archive.fileno())
-                    for table in [r[0] for r in con.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'Msg_*'")]:
-                        value = con.execute(f'SELECT COALESCE(MAX(local_id),0) FROM "{table}"').fetchone()[0]
-                        checkpoint[table] = int(value)
+                    added = archive.commit(new_rows)
                 finally:
                     con.close()
-            tmp_checkpoint = CHECKPOINT.with_suffix(".tmp")
-            tmp_checkpoint.write_text(json.dumps(checkpoint, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp_checkpoint, CHECKPOINT)
-            append_log({"at": now(), "started_at": started, "status": "success", "new_rows": len(new_rows)})
+            append_log({"at": now(), "started_at": started, "status": "success", "new_rows": added})
             return 0
         except Exception as exc:
             append_log({"at": now(), "started_at": started, "status": "failed", "error": str(exc)[:500]})
