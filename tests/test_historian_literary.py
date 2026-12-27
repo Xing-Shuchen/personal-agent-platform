@@ -150,3 +150,73 @@ def test_literary_commit_checks_freshness_under_the_canonical_lock(weekly, monke
     assert not locked
     assert not list(adapter._state_dir().rglob("*.md"))
     assert not list((adapter._state_dir() / "literary").glob("*.json"))
+
+
+def test_missing_projection_requires_explicit_repair_without_a_model(weekly, monkeypatch, capsys):
+    import sys
+
+    adapter, summary = weekly
+    req = _prepare_reply(weekly)
+    result = adapter.complete(req)
+    note = Path(result["metadata"]["obsidian_path"])
+    state = Path(result["metadata"]["literary_path"])
+    expected = state.read_bytes()
+    note.unlink()
+    for action in (adapter.prepare, adapter.complete):
+        skipped = action(req)
+        assert skipped["status"] == "not_ready" and "missing" in skipped["reason"]
+        assert not note.exists()
+    monkeypatch.setattr(adapter, "_HANDOFF_ERROR", None)
+    monkeypatch.setattr(sys, "argv", ["historian.py", "repair-literary", "--period", "2026-W42"])
+    assert adapter.main() == 0
+    assert json.loads(capsys.readouterr().out)["metadata"]["projection_status"] == "restored"
+    assert expected == state.read_bytes() == note.read_bytes()
+    assert adapter.main() == 0
+    assert json.loads(capsys.readouterr().out)["metadata"]["projection_status"] == "current"
+    note.write_text("Manual correction")
+    assert adapter.main() == 1
+    assert json.loads(capsys.readouterr().out)["failure_kind"] == "projection_conflict"
+    assert note.read_text() == "Manual correction"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_first_vault_configuration_can_project_an_existing_render(weekly, tmp_path, monkeypatch, legacy):
+    adapter, summary = weekly
+    monkeypatch.delenv("PERSONAL_HISTORIAN_OBSIDIAN_VAULT")
+    monkeypatch.setenv("PERSONAL_HISTORIAN_ROOT", str(tmp_path / "empty"))
+    req = _prepare_reply(weekly)
+    result = adapter.complete(req)
+    assert result["metadata"]["obsidian_path"] is None
+    state = Path(result["metadata"]["literary_path"])
+    if legacy:
+        receipt = state.with_suffix(".json")
+        fields = json.loads(receipt.read_bytes())
+        fields.pop("literary_sha256")
+        receipt.write_text(json.dumps(fields))
+    monkeypatch.setenv("PERSONAL_HISTORIAN_OBSIDIAN_VAULT", str(tmp_path / "new"))
+    assert adapter.prepare(req)["metadata"]["projection_status"] == "missing"
+    assert adapter.repair_literary("2026-W42", "Asia/Shanghai")["status"] == "success"
+    note = adapter._obsidian_literary_path(adapter.resolve_period("week"))
+    assert note.read_bytes() == state.read_bytes()
+    assert _render(weekly, 2)["status"] == "success"
+    assert "Week revision 2" in note.read_text()
+
+
+@pytest.mark.parametrize("problem", ["stale", "changed", "missing", "modified"])
+def test_repair_does_not_publish_stale_or_unverified_state(weekly, monkeypatch, problem):
+    adapter, summary = weekly
+    result = _render(weekly, 1)
+    note = Path(result["metadata"]["obsidian_path"])
+    state = Path(result["metadata"]["literary_path"])
+    note.unlink()
+    if problem == "stale":
+        monkeypatch.setattr(adapter, "_store", lambda: SimpleNamespace(
+            latest=lambda key: summary, is_stale=lambda key: True))
+    elif problem == "changed":
+        summary["revision"] += 1
+    elif problem == "missing":
+        state.unlink()
+    else:
+        state.write_text(state.read_text() + "manual edit")
+    assert adapter.repair_literary("2026-W42", "Asia/Shanghai")["status"] != "success"
+    assert not note.exists()

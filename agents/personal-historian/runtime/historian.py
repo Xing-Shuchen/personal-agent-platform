@@ -308,20 +308,96 @@ def _literary_transaction(state: Path, store: ArtifactStore):
             yield
 
 
+def _literary_receipt(state: Path) -> dict[str, Any]:
+    try:
+        receipt = json.loads(state.with_suffix(".json").read_bytes())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return receipt if isinstance(receipt, dict) else {}
+
+
+def _projection_status(state: Path, vault: Path | None, receipt: dict[str, Any]) -> str:
+    if not state.is_file() or state.is_symlink():
+        return "render_missing"
+    expected = receipt.get("literary_sha256") or receipt.get("obsidian_sha256")
+    if expected and hashlib.sha256(state.read_bytes()).hexdigest() != expected:
+        return "render_modified"
+    if vault is None:
+        return "unconfigured"
+    if not vault.exists() and not vault.is_symlink():
+        return "missing"
+    if (vault.is_symlink() or not vault.is_file() or str(vault) != receipt.get("obsidian_path")
+            or hashlib.sha256(vault.read_bytes()).hexdigest() != receipt.get("obsidian_sha256")):
+        return "conflict"
+    return "current"
+
+
+def _committed_literary(state: Path, vault: Path | None, receipt: dict[str, Any]) -> dict[str, Any]:
+    status = _projection_status(state, vault, receipt)
+    reason = {
+        "missing": "weekly Obsidian projection missing; use repair-literary to restore the saved render",
+        "conflict": "weekly Obsidian projection modified or unowned; manual review required",
+        "render_missing": "saved weekly render missing; request an explicit rerender",
+        "render_modified": "saved weekly render modified; manual review required",
+    }.get(status, "weekly literary render already committed for this summary revision")
+    return {"status": "not_ready", "reason": reason, "metadata": {"projection_status": status}}
+
+
+def repair_literary(label: str, zone: str) -> dict[str, Any]:
+    """Recreate only a missing export of a current, validated weekly render."""
+    period = resolve_period("week", label, zone)
+    key = f"summary:week:{period.label}"
+    state = _literary_path(key)
+    vault = _obsidian_literary_path(period)
+    store = _store()
+    with _literary_transaction(state, store):
+        receipt = _literary_receipt(state)
+        summary = store.latest(key)
+        if not _same_summary(receipt, summary) or store.is_stale(key):
+            return {"status": "not_ready", "reason": "no current weekly render for this summary"}
+        status = _projection_status(state, vault, receipt)
+        if status == "current":
+            return {"status": "success", "metadata": {"projection_status": status}}
+        if status == "unconfigured":
+            return {"status": "not_ready", "reason": "Obsidian vault is not configured"}
+        if status != "missing":
+            return _failure("projection_conflict", ValueError(f"cannot restore weekly projection: {status}"))
+        data = state.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        expected = receipt.get("literary_sha256") or receipt.get("obsidian_sha256")
+        if expected and digest != expected:
+            return _failure("projection_conflict", ValueError("saved weekly render changed"))
+        # Older receipts without a vault have no render hash. Revalidate the
+        # stored document against this revision before its first projection.
+        try:
+            document = _literary_document(data.decode("utf-8").strip(), summary)
+        except (ValueError, yaml.YAMLError) as exc:
+            return _failure("projection_conflict", exc)
+        if (document + "\n").encode() != data:
+            return _failure("projection_conflict", ValueError("saved weekly render is not canonical Markdown"))
+        if not _write_literary_file(vault, data, projection={}):
+            return _failure("projection_conflict", ValueError("weekly projection appeared during repair"))
+        receipt.update(literary_sha256=digest, obsidian_path=str(vault), obsidian_sha256=digest)
+        _write_literary_file(state.with_suffix(".json"), (json.dumps(receipt, ensure_ascii=False) + "\n").encode())
+        return {"status": "success", "metadata": {"projection_status": "restored",
+                                                   "summary_revision": receipt["summary_revision"]}}
+
+
 def _publish_literary(prepared: dict[str, Any], state: Path, vault: Path | None, data: bytes,
                       store: ArtifactStore) -> dict[str, Any] | None:
     receipt = state.with_suffix(".json")
     with _literary_transaction(state, store):
         key = prepared["summary_id"]
-        if not _same_summary(prepared, store.latest(key)) or store.is_stale(key):
+        summary = store.latest(key)
+        if not _same_summary(prepared, summary) or store.is_stale(key):
             return {"status": "not_ready", "reason": "canonical summary changed or became stale during rendering"}
-        try:
-            previous = json.loads(receipt.read_bytes())
-        except (FileNotFoundError, ValueError):
-            previous = {}
+        previous = _literary_receipt(state)
+        if _same_summary(previous, summary) and not prepared.get("rerender"):
+            return _committed_literary(state, vault, previous)
         metadata = {k: prepared[k] for k in ("summary_revision", "summary_hash")}
+        metadata["literary_sha256"] = hashlib.sha256(data).hexdigest()
         if vault is not None:
-            if not _write_literary_file(vault, data, projection=previous if isinstance(previous, dict) else {}):
+            if not _write_literary_file(vault, data, projection=previous):
                 # Leave the last committed output and receipt together for a safe retry.
                 with tempfile.NamedTemporaryFile(dir=state.parent, prefix=state.stem + ".pending-",
                                                  suffix=".md", delete=False) as draft:
@@ -331,7 +407,7 @@ def _publish_literary(prepared: dict[str, Any], state: Path, vault: Path | None,
                     "error": f"Weekly note is modified or unowned. Review the draft at {draft.name}",
                     "metadata": {"obsidian_path": str(vault), "pending_path": draft.name},
                 }
-            metadata.update(obsidian_path=str(vault), obsidian_sha256=hashlib.sha256(data).hexdigest())
+            metadata.update(obsidian_path=str(vault), obsidian_sha256=metadata["literary_sha256"])
         _write_literary_file(state, data)
         _write_literary_file(receipt, (json.dumps(metadata, ensure_ascii=False) + "\n").encode())
         return None
@@ -599,18 +675,18 @@ def _prepare_literary(payload: dict[str, Any]) -> dict[str, Any]:
         return {"status": "not_ready", "reason": f"canonical summary is missing: {summary_id}"}
     if store.is_stale(summary_id):
         return {"status": "not_ready", "reason": f"canonical summary is stale: {summary_id}"}
-    literary_meta = _literary_path(summary_id).with_suffix(".json")
-    try:
-        previous_render = json.loads(literary_meta.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
-        previous_render = None
-    if isinstance(previous_render, dict) and _same_summary(previous_render, summary):
-        return {"status": "not_ready", "reason": "weekly literary render already committed for this summary revision"}
+    state = _literary_path(summary_id)
+    previous_render = _literary_receipt(state)
+    rerender = args.get("rerender") is True
+    if _same_summary(previous_render, summary) and not rerender:
+        return _committed_literary(state, _obsidian_literary_path(period), previous_render)
     prepared = {
         "kind": "literary", "summary_id": summary_id,
         "summary_revision": summary["revision"], "summary_hash": summary["content_hash"],
         "period": period.to_dict(),
     }
+    if rerender:
+        prepared["rerender"] = True
     required_properties = _literary_properties(summary)
     _prepared_path(payload["run_id"]).write_text(json.dumps(prepared, ensure_ascii=False), encoding="utf-8")
     return {
@@ -624,7 +700,7 @@ def _prepare_literary(payload: dict[str, Any]) -> dict[str, Any]:
         ),
         "metadata": {
             "period": period.label,
-            "idempotency_key": f"literary:{summary_id}:{summary['content_hash']}",
+            "idempotency_key": f"literary:{summary_id}:{summary['revision']}:{summary['content_hash']}",
         },
     }
 
@@ -998,6 +1074,21 @@ def _complete_thread_creation(payload: dict[str, Any], prepared: dict[str, Any],
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["repair-literary"]:
+        import argparse
+
+        parser = argparse.ArgumentParser(description="Restore a missing validated weekly Obsidian export")
+        parser.add_argument("--period", required=True)
+        parser.add_argument("--timezone", default=os.environ.get("PERSONAL_HISTORIAN_TIMEZONE", "Asia/Shanghai"))
+        args = parser.parse_args(sys.argv[2:])
+        os.environ.setdefault("PAP_AGENT_STATE_DIR", str(Path(__file__).resolve().parents[3] / "var" / "personal-historian"))
+        try:
+            output = ({"status": "not_ready", "reason": _HANDOFF_ERROR} if _HANDOFF_ERROR
+                      else repair_literary(args.period, args.timezone))
+        except Exception as exc:
+            output = _failure("projection_conflict", exc)
+        print(json.dumps(output, ensure_ascii=False))
+        return 0 if output["status"] == "success" else 1
     if _HANDOFF_ERROR is not None and len(sys.argv) == 2 and sys.argv[1] in {"prepare", "complete"}:
         payload = ({"status": "not_ready", "reason": _HANDOFF_ERROR} if sys.argv[1] == "prepare"
                    else {"status": "error", "error": _HANDOFF_ERROR})
