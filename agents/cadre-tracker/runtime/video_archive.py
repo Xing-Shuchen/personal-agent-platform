@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -141,10 +144,20 @@ def clean(raw, review, duration):
     fixes = review.get("corrections", {})
     if not set(fixes).issubset({str(x["start"]) for x in raw["rows"]}):
         raise ValueError("Correction timestamp missing from original")
+    corrected = []
+    used = set()
+    for item in raw["rows"]:
+        key = str(item["start"])
+        if key in fixes:
+            if key in used:
+                raise ValueError(f"ambiguous original timestamp: {key}")
+            item = dict(item, text=fixes[key])
+            used.add(key)
+        corrected.append(item)
     rows = []
-    for item in sorted(raw["rows"] + review.get("insert", []), key=lambda x: x["start"]):
+    for item in sorted(corrected + review.get("insert", []), key=lambda x: x["start"]):
         start, end = item["start"], item["end"]
-        text = " ".join(fixes.get(str(start), item["text"]).split())
+        text = " ".join(item["text"].split())
         if not 0 <= start < end <= duration + 2000:
             raise ValueError("Invalid timestamp")
         if not text:
@@ -185,29 +198,109 @@ def export(folder, info, raw, review, rows):
     write(folder/"transcript.txt", "\n".join(lines)+"\n")
 
 
-def archive(conn, folder):
-    info, raw = read(folder/"metadata.json"), read(folder/"raw.json")
-    vid = video_id(info["id"])
-    if folder.name != vid:
-        raise ValueError("Archive ID mismatch")
-    review = read(folder/"review.json") if (folder/"review.json").exists() else {}
-    duration = round(info["duration"]*1000)
-    rows = clean(raw, review, duration)
-    digest = hashlib.sha256(dump([info, raw, review, rows]).encode()).hexdigest()
-    export(folder, info, raw, review, rows)
+FORMATS = ("captions.srt", "transcript.txt")
+
+
+@contextmanager
+def _archive_lock(conn, folder):
+    if conn.in_transaction:
+        raise ValueError("Archive publication requires an idle connection")
+    with private(folder / ".archive.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _switch(folder, name, target):
+    link = folder / name
+    if link.is_symlink() and os.readlink(link) == target:
+        return
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        pointer = Path(tmp) / name
+        pointer.symlink_to(target)
+        os.replace(pointer, link)
+
+
+def _publish(folder, stage, digest):
+    """Only the final .current symlink switches both public filenames."""
+    versions = private(folder / ".exports")
+    versions.mkdir(mode=0o700, exist_ok=True)
+    version = versions / digest
+    if not version.exists():
+        stage.rename(version)
+    elif not all((version / f).is_file() and (version / f).read_bytes() == (stage / f).read_bytes()
+                 for f in FORMATS):
+        # A damaged cache must not prevent restoration from committed cues.
+        version = versions / stage.name
+        stage.rename(version)
+    if not os.path.lexists(folder / ".current") and all((folder / f).is_file() for f in FORMATS):
+        # Upgrade legacy flat exports without exposing one new and one old file.
+        legacy = Path(tempfile.mkdtemp(dir=versions, prefix="legacy-"))
+        for name in FORMATS:
+            os.link(folder / name, legacy / name)
+        _switch(folder, ".current", str(legacy.relative_to(folder)))
+    for name in FORMATS:
+        _switch(folder, name, ".current/" + name)
+    _switch(folder, ".current", str(version.relative_to(folder)))
+
+
+def _finish_export(conn, folder, stage, digest):
+    _publish(folder, stage, digest)
     with conn:
-        old = conn.execute("SELECT digest FROM video_sources WHERE video_id=?", (vid,)).fetchone()
-        if not old or old[0] != digest:
-            conn.execute("DELETE FROM video_sources WHERE video_id=?", (vid,))
-            conn.execute("""INSERT INTO video_sources
-                (video_id,title,channel,published,duration_ms,method,digest,review_json)
-                VALUES (?,?,?,?,?,?,?,?)""", (vid, info["title"], info["channel"], info.get("upload_date"),
-                                              duration, raw["method"], digest, dump(review)))
-            conn.executemany("INSERT INTO video_cues VALUES (?,?,?,?,?,?)",
-                             [(vid, i, r["start"], r["end"], r["text"], r.get("score"))
-                              for i, r in enumerate(rows, 1)])
-    return dict(folder=str(folder), cues=len(rows), characters=sum(len(r["text"]) for r in rows),
-                unchanged=bool(old and old[0] == digest))
+        conn.execute("DELETE FROM pending_video_exports WHERE video_id=? AND digest=?", (folder.name, digest))
+
+
+def _recover_locked(conn, folder):
+    source = conn.execute(
+        """SELECT s.* FROM video_sources s JOIN pending_video_exports p USING(video_id,digest)
+           WHERE s.video_id=?""", (folder.name,)).fetchone()
+    if not source:
+        return False
+    rows = [dict(start=r[0], end=r[1], text=r[2]) for r in conn.execute(
+        "SELECT start_ms,end_ms,body FROM video_cues WHERE video_id=? ORDER BY seq", (folder.name,))]
+    info = dict(id=folder.name, channel=source["channel"], title=source["title"],
+                upload_date=source["published"] or "")
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".stage-") as tmp:
+        export(Path(tmp), info, source, json.loads(source["review_json"]), rows)
+        _finish_export(conn, folder, Path(tmp), source["digest"])
+    return True
+
+
+def recover_export(conn, folder):
+    """Retry an interrupted publication without depending on mutable source files."""
+    with _archive_lock(conn, folder):
+        return _recover_locked(conn, folder)
+
+
+def archive(conn, folder):
+    folder = private(folder)
+    with _archive_lock(conn, folder):
+        _recover_locked(conn, folder)
+        info, raw = read(folder/"metadata.json"), read(folder/"raw.json")
+        vid = video_id(info["id"])
+        if folder.name != vid:
+            raise ValueError("Archive ID mismatch")
+        review = read(folder/"review.json") if (folder/"review.json").exists() else {}
+        duration = round(info["duration"]*1000)
+        rows = clean(raw, review, duration)
+        digest = hashlib.sha256(dump([info, raw, review, rows]).encode()).hexdigest()
+        with tempfile.TemporaryDirectory(dir=folder, prefix=".stage-") as tmp:
+            export(Path(tmp), info, raw, review, rows)
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                old = conn.execute("SELECT digest FROM video_sources WHERE video_id=?", (vid,)).fetchone()
+                if not old or old[0] != digest:
+                    conn.execute("DELETE FROM video_sources WHERE video_id=?", (vid,))
+                    conn.execute("""INSERT INTO video_sources
+                        (video_id,title,channel,published,duration_ms,method,digest,review_json)
+                        VALUES (?,?,?,?,?,?,?,?)""", (vid, info["title"], info["channel"], info.get("upload_date"),
+                                                     duration, raw["method"], digest, dump(review)))
+                    conn.executemany("INSERT INTO video_cues VALUES (?,?,?,?,?,?)",
+                                     [(vid, i, r["start"], r["end"], r["text"], r.get("score"))
+                                      for i, r in enumerate(rows, 1)])
+                conn.execute("INSERT INTO pending_video_exports VALUES (?,?)", (vid, digest))
+            _finish_export(conn, folder, Path(tmp), digest)
+        return dict(folder=str(folder), cues=len(rows), characters=sum(len(r["text"]) for r in rows),
+                    unchanged=bool(old and old[0] == digest))
 
 
 def search(conn, term, limit):
@@ -223,7 +316,7 @@ def search(conn, term, limit):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "archive", "search", "list"))
+    parser.add_argument("action", choices=("prepare", "archive", "recover", "search", "list"))
     parser.add_argument("value", nargs="?")
     parser.add_argument("--band", nargs=2, type=int, metavar=("TOP", "BOTTOM"))
     parser.add_argument("--limit", type=int, default=10)
@@ -231,18 +324,18 @@ def main():
     if args.action != "list" and not args.value:
         parser.error("Missing URL, ID or keyword")
     path = private(db.default_db_path())
-    if args.action in ("prepare", "archive"):
+    if args.action in ("prepare", "archive", "recover"):
         vid = video_id(args.value)
         folder = private(path.parent/"video-archive"/vid)
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         if args.action == "prepare":
             print(dump(dict(prepare(folder, vid, args.band), folder=str(folder))))
             return
-    conn = db.connect(path, readonly=args.action != "archive")
+    conn = db.connect(path, readonly=args.action not in ("archive", "recover"))
     try:
-        if args.action == "archive":
+        if args.action in ("archive", "recover"):
             db.migrate(conn)
-            result = archive(conn, folder)
+            result = archive(conn, folder) if args.action == "archive" else {"recovered": recover_export(conn, folder)}
         elif args.action == "search":
             result = search(conn, args.value, args.limit)
         else:

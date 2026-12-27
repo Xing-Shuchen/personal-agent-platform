@@ -839,7 +839,8 @@ def test_cli_end_to_end(tmp_path: Path, capsys):
     db_path = tmp_path / "cli_cadre.sqlite3"
     assert cli_mod.main(["--db", str(db_path), "migrate", "--seed"]) == 0
     mig_out = json.loads(capsys.readouterr().out)
-    assert mig_out["total"] == 5
+    assert mig_out["total"] == len(list(db_mod.MIGRATIONS_DIR.glob("*.sql")))
+    assert "0006_video_publication.sql" in mig_out["applied"]
     assert mig_out["seed"]["lineage_pairs_added"] >= 80
 
     bundle_path = tmp_path / "bundle.json"
@@ -1192,3 +1193,90 @@ def test_legacy_status_keeps_its_date_after_migration_and_old_replay(cadre_conn)
                   published_at="2020-03-01T00:00:00Z")
     assert conn.execute("SELECT status FROM persons").fetchone()[0] == "retired"
     assert tuple(conn.execute("SELECT source_id, is_current FROM person_status_history").fetchone()) == ("old", 0)
+
+
+def _video_fixture(tmp_path):
+    video = _mods["video_archive"]
+    folder = tmp_path / "abcdefghijk"
+    folder.mkdir()
+    video.write(folder / "metadata.json", video.dump(dict(id=folder.name, title="访谈", channel="频道", duration=5)))
+    video.write(folder / "raw.json", video.dump(dict(method="test", rows=[dict(start=0, end=900, text="旧句")])))
+    return video, folder
+
+
+def test_video_corrections_are_scoped_to_unambiguous_original_cues(cadre_conn, tmp_path):
+    conn, _ = cadre_conn
+    video, folder = _video_fixture(tmp_path)
+    inserted = dict(start=0, end=500, text="补句")
+    review = dict(corrections={"0": "改字"}, insert=[inserted])
+    video.write(folder / "review.json", video.dump(review))
+    assert video.archive(conn, folder)["cues"] == 2
+    assert video.search(conn, "补句", 1)[0]["preceding"] == "改字"
+    assert "补句" in (folder / "transcript.txt").read_text()
+    raw = video.read(folder / "raw.json")
+    raw["rows"].append(dict(inserted))
+    with pytest.raises(ValueError, match="ambiguous"):
+        video.clean(raw, review, 5000)
+
+
+@pytest.mark.parametrize("failure", ["db", "transcript", "publish"])
+def test_video_export_recovery_keeps_both_files_on_one_generation(cadre_conn, tmp_path, monkeypatch, failure):
+    import sqlite3
+
+    conn, _ = cadre_conn
+    video, folder = _video_fixture(tmp_path)
+    video.archive(conn, folder)
+    def contents():
+        return [(folder / f).read_text() for f in ("captions.srt", "transcript.txt")]
+    before = contents()
+    video.write(folder / "review.json", video.dump(dict(corrections={"0": "新句"})))
+    with monkeypatch.context() as patch:
+        if failure == "db":
+            conn.execute("""CREATE TRIGGER stop BEFORE INSERT ON video_cues
+                            BEGIN SELECT RAISE(ABORT,'interrupted'); END""")
+        elif failure == "transcript":
+            old_write = video.write
+            def fail_second(path, content):
+                if path.name == "transcript.txt":
+                    raise OSError("interrupted")
+                return old_write(path, content)
+            patch.setattr(video, "write", fail_second)
+        else:
+            def interrupted(*args):
+                raise OSError("interrupted")
+            patch.setattr(video, "_publish", interrupted)
+        with pytest.raises((OSError, sqlite3.IntegrityError), match="interrupted"):
+            video.archive(conn, folder)
+    assert contents() == before and not conn.in_transaction
+    assert bool(video.search(conn, "新句", 1)) == (failure == "publish")
+    assert bool(conn.execute("SELECT 1 FROM pending_video_exports").fetchone()) == (failure == "publish")
+    if failure == "db":
+        conn.execute("DROP TRIGGER stop")
+    if failure == "publish":
+        (folder / "raw.json").unlink()
+        video.recover_export(conn, folder)
+    else:
+        video.archive(conn, folder)
+    assert all("新句" in content and "旧句" not in content for content in contents())
+    assert not conn.execute("SELECT 1 FROM pending_video_exports").fetchone()
+
+
+def test_person_projection_recreates_missing_managed_fields_and_preserves_comments(cadre_conn, tmp_path):
+    import yaml
+
+    conn, _ = cadre_conn
+    conn.execute("INSERT INTO persons(person_id,name) VALUES ('person','名字')")
+    def project():
+        return obsidian_mod.project_person_note(conn, "person", vault_dir=tmp_path)
+    path = Path(project()["path"])
+    lines = [line for line in path.read_text().splitlines() if not line.startswith(("updated_at:", "current_rank:"))]
+    lines.insert(1, "custom: {status: active}  # 备注")
+    edited = "\r\n".join(lines).replace("status: active\r\n", "status: active  # 个人备注\r\n")
+    path.write_bytes((edited + "\r\n我的记录").encode())
+    conn.execute("UPDATE persons SET status='retired',current_rank='其他' WHERE person_id='person'")
+    assert project()["updated"]
+    data = path.read_bytes().decode()
+    header = yaml.safe_load(data.split("---")[1])
+    assert header["status"] == "retired" and header["current_rank"] == "其他" and header["updated_at"]
+    assert "custom: {status: active}  # 备注\r\n" in data and "# 个人备注\r\n" in data
+    assert data.endswith("\r\n我的记录") and not project()["updated"]

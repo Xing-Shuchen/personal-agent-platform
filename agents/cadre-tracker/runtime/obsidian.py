@@ -132,6 +132,7 @@ def render_person_graph_block(
     return "\n".join(lines)
 
 
+_MANAGED_FIELDS = ("name", "status", "current_rank")
 _HEADER = re.compile(r"\A---\r?\n(.*?)^---\r?\n", re.MULTILINE | re.DOTALL)
 
 
@@ -197,7 +198,7 @@ def _write_note(path: Path, old: str | None, text: str) -> None:
 
 
 def _render_note(old: str | None, person: sqlite3.Row, block: str) -> str:
-    fields = {k: person[k] for k in ("person_id", "name", "status", "current_rank")}
+    fields = {k: person[k] for k in ("person_id", *_MANAGED_FIELDS)}
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if old is None:
         fields.update(updated_at=now, tags=["cadre-graph", "person"])
@@ -215,15 +216,40 @@ def _render_note(old: str | None, person: sqlite3.Row, block: str) -> str:
     after = rest.partition(ANCHOR_END)[2]
     body = before + block.replace("\n", newline) + after
 
-    def update(key: str, value: str, text: str) -> str:
-        line = yaml.safe_dump({key: value}, allow_unicode=True, width=10_000).rstrip()
-        return re.sub(rf"^{key}:[^\r\n]*", lambda _: line, text, count=1, flags=re.MULTILINE)
+    # Replace top-level YAML values by span. A nested status, the spelling
+    # of a quoted key, or an inline user comment is not part of our edit.
+    source = header[1]
+    pairs = yaml.compose(source, Loader=yaml.BaseLoader).value
+    managed = {}
+    for key, value in pairs:
+        if key.value not in (*_MANAGED_FIELDS, "updated_at"):
+            continue
+        if key.value in managed or not isinstance(value, yaml.ScalarNode):
+            raise CadreError(f"Ambiguous managed property: {key.value}")
+        managed[key.value] = value
 
-    for key in ("name", "status", "current_rank"):
-        prefix = update(key, fields[key], prefix)
-    if prefix + body == old:
+    changed = {key: fields[key] for key in _MANAGED_FIELDS
+               if key not in managed or managed[key].value != str(fields[key])}
+    if not changed and "updated_at" in managed and prefix + body == old:
         return old
-    return update("updated_at", now, prefix) + body
+    changed["updated_at"] = now
+    edits = []
+    for key, value in changed.items():
+        line = yaml.safe_dump({key: value}, allow_unicode=True, width=10_000).rstrip().replace("\n", newline)
+        if key not in managed:
+            source += line + newline
+            continue
+        node = managed[key]
+        start, end = node.start_mark.index, node.end_mark.index
+        replacement = line.split(": ", 1)[1]
+        if start == end:
+            replacement = " " + replacement
+        if source[start:end].endswith("\n"):
+            replacement += newline
+        edits.append((start, end, replacement))
+    for start, end, replacement in sorted(edits, reverse=True):
+        source = source[:start] + replacement + source[end:]
+    return old[:header.start(1)] + source + old[header.end(1):header.end()] + body
 
 
 def project_person_note(

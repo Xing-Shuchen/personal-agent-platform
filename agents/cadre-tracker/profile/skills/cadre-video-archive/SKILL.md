@@ -37,13 +37,13 @@ video_archive prepare "$URL" --band 399 431
 ## 校订与入库
 
 1. 检查 raw.json 首尾与 metadata.json 时长，逐一抽查 gaps_ms、check_ms、数字和人名。使用 ffmpeg 在 source.mp4 指定时间截帧到同一文件夹复核。明显缺段先补齐，未解决的缺口写入 notes 并告知用户。不要把无字幕的停顿或片尾补成口述。
-2. 原始结果不改。在同一文件夹写 review.json，保留已有人工作业。corrections 用原始起始毫秒作键，仅改可核实的识别错误。insert 只补画面确有的漏句。原片笔误在 notes 说明。按时间升序组织章节（秒），注明作者观点、可核查问题和疑点。分清画面字幕和音频逐字稿。
+2. 原始结果不改。在同一文件夹写 review.json，保留已有人工作业。corrections 用原始起始毫秒作键，仅改可核实的识别错误。insert 只补画面确有的漏句。先校订原句，再插入补句。同一时刻有多条原句时，需先人工核对，不能用单个时间戳批量覆盖。原片笔误在 notes 说明。按时间升序组织章节（秒），注明作者观点、可核查问题和疑点。分清画面字幕和音频逐字稿。
 
 ```json
 {"chapters":[[0,"背景"],[120,"作者的论据"]],"notes":["导读与核验提示"],"corrections":{},"insert":[]}
 ```
 
-3. 执行归档。检查 transcript.txt、captions.srt、原始数据、条数和时间范围。相同视频 ID 再归档更新同一份记录，重复执行应返回 unchanged 为真。避免在原始数据不全时替换旧档。
+3. 执行归档。检查 transcript.txt、captions.srt、原始数据、条数和时间范围。相同视频 ID 再归档更新同一份记录，重复执行应返回 unchanged 为真。避免在原始数据不全时替换旧档。两个文件通过同一版本指针发布。若入库后发布中断，可用 `video_archive recover "$URL"` 从已提交的字幕恢复导出。下次归档也会先恢复待发布版本。
 
 ```bash
 video_archive archive "$URL"
