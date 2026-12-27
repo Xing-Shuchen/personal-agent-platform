@@ -673,3 +673,43 @@ def test_store_bundle_failure_leaves_vault_untouched(tmp_path):
         pass
     # No sync was invoked for the rolled-back bundle.
     assert only_file(vault).read_text(encoding="utf-8") == before
+
+
+def test_incremental_export_refreshes_all_members_after_event_only_edit(tmp_path, monkeypatch):
+    conn = fresh(tmp_path)
+    first = db.store_bundle(conn, {
+        "threads": [{"id": key, "title": key} for key in ("alpha", "beta", "gamma")],
+        "events": [{"id": "shared", "summary": "Original", "thread_refs": ["alpha", "beta"]}],
+    })
+    vault, _ = sync(conn, tmp_path, first["touched_threads"])
+    stamp = conn.execute("SELECT last_event_ingested_at FROM threads WHERE id='beta'").fetchone()[0]
+    monkeypatch.setattr(db, "_now", lambda: "2030-01-01T10:00:00Z")
+    for i, refs in enumerate(({}, {"thread_refs": ["alpha"]}, {"thread_refs": ["gamma"]})):
+        summary = f"Correction {i}"
+        changed = db.store_bundle(conn, {"events": [{"id": "shared", "summary": summary, **refs}]})
+        expected = ["alpha", "beta"] if i < 2 else ["alpha", "beta", "gamma"]
+        assert changed["touched_threads"] == expected
+        _, update = sync(conn, tmp_path, changed["touched_threads"])
+        assert not update["errors"]
+        for thread in expected:
+            assert summary in (vault / f"{thread}.md").read_text()
+    assert conn.execute("SELECT last_event_ingested_at FROM threads WHERE id='beta'").fetchone()[0] == stamp
+
+
+def test_quote_reassignment_and_source_correction_invalidate_dependent_threads(tmp_path):
+    conn = fresh(tmp_path)
+    quote = {"id": "quote", "event_ref": "a", "source_ref": "report", "quote_text": "First account"}
+    source = {"id": "report", "canonical_url": "https://example.org/source", "title": "Old title"}
+    db.store_bundle(conn, {
+        "threads": [{"id": key, "title": key} for key in ("alpha", "beta")],
+        "events": [{"id": "a", "summary": "first", "thread_refs": ["alpha"]},
+                   {"id": "b", "summary": "second", "thread_refs": ["beta"]}],
+        "sources": [source], "quotes": [quote],
+        "claims": [{"event_ref": "a", "source_ref": "report", "statement": "Report claim"}],
+    })
+    updated = db.store_bundle(conn, {"quotes": [dict(quote, event_ref="b")]})
+    assert updated["touched_threads"] == ["alpha", "beta"]
+    updated = db.store_bundle(conn, {"quotes": [{"id": "quote", "source_ref": "report", "quote_text": "Edit"}]})
+    assert updated["touched_threads"] == ["beta"]
+    corrected = db.store_bundle(conn, {"sources": [dict(source, title="Corrected")]})
+    assert corrected["touched_threads"] == ["alpha", "beta"]

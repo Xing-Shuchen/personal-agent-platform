@@ -256,7 +256,7 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
     Returns ``touched_threads``: threads whose stored content was created or
     modified by this bundle (thread upserts, events attached to a thread,
     claim changes on member events, thread-scoped questions/queries, and
-    relations with a thread endpoint). Pure event-level or candidate-level
+    relations with a thread endpoint). Unattached events and candidate-only
     writes return an empty list, so callers can skip side effects such as
     the Obsidian export.
     """
@@ -267,6 +267,7 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
     refs: dict[str, str] = {}
     counts: dict[str, int] = {}
     touched: set[str] = set()
+    affected_events: set[str] = set()
 
     def remember(item: dict[str, Any], identifier: str) -> None:
         ref = item.get("ref")
@@ -320,6 +321,11 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
                  item.get("content_hash"), _json(item.get("metadata"), {}), now),
             )
             counts["sources"] = counts.get("sources", 0) + 1
+            affected_events.update(row[0] for row in conn.execute(
+                """SELECT event_id FROM claims WHERE source_id = ?
+                   UNION SELECT event_id FROM quotes WHERE source_id = ? AND event_id IS NOT NULL""",
+                (identifier, identifier),
+            ))
 
         for item in _items(bundle, "entities"):
             name = str(_required(item, "name", "entity"))
@@ -504,7 +510,7 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
                         "UPDATE threads SET last_event_ingested_at = ? WHERE id = ?",
                         (now, thread_id),
                     )
-                touched.add(thread_id)
+            affected_events.add(identifier)
             for raw_entity in item.get("entity_names", []):
                 entity_id, role = ensure_entity(raw_entity, "event.entity_names")
                 conn.execute(
@@ -533,10 +539,7 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
                  resolve(superseded, "claim.superseded_by") if superseded else None, now, now),
             )
             counts["claims"] = counts.get("claims", 0) + 1
-            for row in conn.execute(
-                "SELECT thread_id FROM thread_events WHERE event_id = ?", (event_id,)
-            ):
-                touched.add(row[0])
+            affected_events.add(event_id)
 
         for item in _items(bundle, "thread_states"):
             thread_id = resolve(_required(item, "thread_ref", "thread_state"), "thread_state.thread_ref")
@@ -584,12 +587,14 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
                 raise ChronicleError("quote.slug must be a non-empty string when present")
             if slug is not None and summary is None:
                 raise ChronicleError("quote.summary is required when quote.slug is present")
+            prior = conn.execute(
+                "SELECT event_id, quote_format FROM quotes WHERE id = ?", (identifier,)
+            ).fetchone()
+            if prior and prior["event_id"]:
+                affected_events.add(prior["event_id"])
             if quote_format is None:
                 # quote_format is NOT NULL: an omitted format keeps the stored
                 # one instead of downgrading markdown quotes to text.
-                prior = conn.execute(
-                    "SELECT quote_format FROM quotes WHERE id = ?", (identifier,)
-                ).fetchone()
                 quote_format = str(prior["quote_format"]) if prior else "text"
             conn.execute(
                 """INSERT INTO quotes
@@ -614,10 +619,7 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
             )
             counts["quotes"] = counts.get("quotes", 0) + 1
             if event_id:
-                for row in conn.execute(
-                    "SELECT thread_id FROM thread_events WHERE event_id = ?", (event_id,)
-                ):
-                    touched.add(row[0])
+                affected_events.add(event_id)
 
         for item in _items(bundle, "questions"):
             thread_id = resolve(_required(item, "thread_ref", "question"), "question.thread_ref")
@@ -696,6 +698,7 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
                  _json(item.get("evidence"), []), item.get("status", "active"), now, now),
             )
             counts["interpretations"] = counts.get("interpretations", 0) + 1
+            affected_events.update((earlier, later))
 
         for item in _items(bundle, "personal_links"):
             event_id = resolve(_required(item, "world_event_ref", "personal_link"),
@@ -756,6 +759,12 @@ def store_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, 
             )
             counts["reports"] = counts.get("reports", 0) + 1
 
+        # Resolve membership from the final graph. An edit can omit every
+        # thread_ref, and a moved quote invalidates both its old and new event.
+        for event_id in affected_events:
+            touched.update(row[0] for row in conn.execute(
+                "SELECT thread_id FROM thread_events WHERE event_id = ?", (event_id,),
+            ))
         conn.commit()
     except Exception:
         conn.rollback()
