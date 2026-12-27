@@ -233,19 +233,9 @@ def run(config_path: Path, limit: int | None = None,
     epub = epub_path(root, config.get("epub")) if config.get("epub") else None
     index = EpubIndex(epub) if epub else None
     ocr = OCR(config)  # Explicit local model paths: no run-time download.
-    for page in pages:
-        if (page["auto_rotation"] or page["auto_roi"]) and not page["input_error"]:
-            source = source_image(page)
-            if page["auto_roi"]:
-                page["valid_page_roi"] = infer_page_roi(source)
-                page["transform"]["crop"] = page["valid_page_roi"]
-            x1, y1, x2, y2 = page["valid_page_roi"]
-            if page["auto_rotation"]:
-                page["rotation"] = infer_page_rotation(
-                    source[y1:y2, x1:x2], ocr, config.get("selection", {}))
-                page["transform"]["rotation_clockwise"] = page["rotation"]
     fingerprint = hashlib.sha256(json.dumps({"config": config,
-        "inputs": [(p["source_sha256"], p["rotation"], p["deskew_degrees"],
+        "inputs": [(p["source_sha256"], p["source_page_index"], p["scan_index"],
+                    p["auto_rotation"], p["auto_roi"], p["rotation"], p["deskew_degrees"],
                     p["valid_page_roi"], p["annotation_regions"], p["bracket_regions"])
                    for p in pages], "epub": index.sha256 if index else None,
         "models": ocr.hashes, "version": __version__},
@@ -270,9 +260,24 @@ def run(config_path: Path, limit: int | None = None,
                   if k not in {"source_path", "auto_rotation", "auto_roi"}}
         record.update({"processing_status": "processing", "selected_line_count": 0,
                        "issues": [], "page_number": _empty_page_number()})
+        stage = "input"
         try:
+            if page["input_error"]:
+                raise ValueError(page["input_error"])
             source = source_image(page)
+            if page["auto_roi"]:
+                stage = "automatic_crop"
+                page["valid_page_roi"] = record["valid_page_roi"] = infer_page_roi(source)
+                page["transform"]["crop"] = page["valid_page_roi"]
+            if page["auto_rotation"]:
+                stage = "automatic_rotation"
+                x1, y1, x2, y2 = page["valid_page_roi"]
+                page["rotation"] = record["rotation"] = infer_page_rotation(
+                    source[y1:y2, x1:x2], ocr, config.get("selection", {}))
+                page["transform"]["rotation_clockwise"] = page["rotation"]
+            stage = "transform"
             working = working_image(source, page)
+            stage = "page"
             visual_key = _cache_key({"image": page["source_sha256"],
                 "frame": page["source_page_index"], "roi": page["valid_page_roi"],
                 "rotation": page["rotation"], "deskew": page["deskew_degrees"],
@@ -394,7 +399,7 @@ def run(config_path: Path, limit: int | None = None,
             record["processing_status"] = "failed"
             reason = "unsupported_input" if page.get("input_error") else "processing_error"
             record["issues"].append(reason)
-            failures.append({"stage": "page", "reason_code": reason,
+            failures.append({"stage": stage, "reason_code": reason, "scan_index": page["scan_index"],
                              "page_id": page["page_id"], "detail": str(exc)})
         record["elapsed_seconds"] = round(time.monotonic() - page_start, 3)
         page_records.append(record)

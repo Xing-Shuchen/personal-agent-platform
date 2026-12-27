@@ -398,8 +398,12 @@ def build_review(run: Path) -> None:
                      f"<p>页码：{_e(number['status'])}；视觉读数 "
                      f"{_e(number['observed_label'])}；推断 {_e(number['inferred_value'])}；"
                      f"候选 {_e([(x['raw'], x['region']) for x in number['candidates']])}；"
-                     f"依据 {_e(number['inference_evidence'])}</p>"
-                     f"<p><a href='{_e(clean)}'>打开转正单页</a> · "
+                     f"依据 {_e(number['inference_evidence'])}</p>")
+        if page["processing_status"] == "failed":
+            parts.append(f"<p class='flag'>处理失败，可用 <code>--scan-index {_e(page['scan_index'])}</code> 重试。"
+                         f"<a href='{_e(source_link)}'>打开原始扫描件</a></p></section>")
+            continue
+        parts.append(f"<p><a href='{_e(clean)}'>打开转正单页</a> · "
                      f"<a href='{_e(overlay)}'>打开框选图</a> · "
                      f"<a href='{_e(source_link)}'>打开原始扫描件</a></p>")
         if (run / overlay).exists():
