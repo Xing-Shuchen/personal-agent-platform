@@ -1,0 +1,91 @@
+apiVersion: pap/v1
+kind: Agent
+metadata:
+  name: personal-data-sync
+  description: 个人全生命周期数据同步、全景上下文快照编译、L4/L5 安全脱敏与跨维主动幕僚（PDFS / SPEC v0.11）。
+spec:
+  enabled: false  # 在本地忽略文件 var/config/agents.yaml 中按需开启
+  profile:
+    name: personal-data-sync
+    source: profile
+  capabilities:
+    - local_state.write
+    - proactive_message.write
+  proactive:
+    enabled: true
+    class: ambient
+    desired_jobs:
+      - name: pds-inbox-ingest
+        schedule: "*/15 * * * *"
+        timezone: Asia/Shanghai
+        skill: pds-sync-ops
+        args:
+          source: all
+        attach_to_session: false
+        delivery: local
+        runner: command
+        command:
+          - .venv/bin/python
+          - agents/personal-data-sync/runtime/cli.py
+          - ingest
+          - --source
+          - all
+          - --pull-imap
+        enabled: true
+
+      - name: pds-snapshot-compile
+        schedule: "30 4 * * *"
+        timezone: Asia/Shanghai
+        skill: pds-sync-ops
+        args: {}
+        attach_to_session: false
+        delivery: local
+        runner: command
+        command:
+          - .venv/bin/python
+          - agents/personal-data-sync/runtime/cli.py
+          - compile-snapshot
+        enabled: true
+
+      - name: pds-health-screen-audit
+        schedule: "35 7 * * *"
+        timezone: Asia/Shanghai
+        skill: pds-chief-of-staff
+        args:
+          mode: health_screen_audit
+        attach_to_session: false
+        delivery: user-home
+        runner: command
+        command:
+          - .venv/bin/python
+          - agents/personal-data-sync/runtime/cli.py
+          - health-screen-audit
+        enabled: false
+
+      - name: pds-morning-brief
+        schedule: "45 8 * * *"
+        timezone: Asia/Shanghai
+        deliver_at: "09:00"
+        skill: pds-morning-brief
+        args:
+          max_items: 5
+        attach_to_session: false
+        delivery: user-home
+        enabled: false
+
+      - name: pds-weekly-review
+        schedule: "0 20 * * 0"
+        timezone: Asia/Shanghai
+        skill: pds-chief-of-staff
+        args:
+          mode: weekly_review
+        attach_to_session: true
+        delivery: user-home
+        enabled: false
+  state:
+    private:
+      - config
+      - bronze
+      - silver
+      - gold
+      - logs

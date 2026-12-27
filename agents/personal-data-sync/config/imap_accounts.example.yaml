@@ -1,0 +1,48 @@
+# Local IMAP account configuration template for Personal Data Full Sync.
+# Copy this file to `var/personal-data-sync/config/imap_accounts.yaml`
+# (ignored by Git) and set `chmod 600` on it.
+#
+# Never store real credentials or email addresses in tracked repository files.
+# Recommended: provide app-specific passwords via `password_env` or `password_cmd`
+# (e.g. `secret-tool lookup service pds-imap account gmail`).
+
+accounts:
+  - name: gmail
+    provider: gmail            # preset: imap.gmail.com:993 (SSL)
+    enabled: false
+    username: "user@example.com"
+    password_env: "PDS_IMAP_PASS_GMAIL"
+    folders: ["INBOX"]
+    initial_lookback_days: 30
+    max_messages_per_run: 200
+    extract_csv_bills: true
+
+  - name: qq
+    provider: qq               # preset: imap.qq.com:993 (SSL)
+    enabled: false
+    username: "user@qq.com"
+    password_env: "PDS_IMAP_PASS_QQ"
+    folders: ["INBOX"]
+    initial_lookback_days: 30
+    max_messages_per_run: 200
+    extract_csv_bills: true
+
+  - name: netease163
+    provider: netease_163      # preset: imap.163.com:993 (SSL + RFC2971 ID handshake)
+    enabled: false
+    username: "user@163.com"
+    password_env: "PDS_IMAP_PASS_163"
+    folders: ["INBOX"]
+    initial_lookback_days: 30
+    max_messages_per_run: 200
+    extract_csv_bills: true
+
+  - name: exmail
+    provider: exmail           # preset: imap.exmail.qq.com:993 (SSL)
+    enabled: false
+    username: "user@company.example"
+    password_env: "PDS_IMAP_PASS_EXMAIL"
+    folders: ["INBOX"]
+    initial_lookback_days: 30
+    max_messages_per_run: 200
+    extract_csv_bills: true

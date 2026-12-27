@@ -6,6 +6,7 @@ agents:
   intelligence: {enabled: false}
   investment-specialist: {enabled: false}
   librarian: {enabled: false}
+  personal-data-sync: {enabled: false}
   personal-historian: {enabled: false}
   red-team: {enabled: false}
   serendipity: {enabled: false}

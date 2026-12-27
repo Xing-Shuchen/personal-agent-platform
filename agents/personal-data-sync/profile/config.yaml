@@ -1,0 +1,28 @@
+# Personal Data Full Sync (PDFS) 非敏感默认运行配置
+# 私人档案、账单原件与锚点密钥一律位于忽略目录 var/personal-data-sync/ 或 PAP_PDS_ROOT。
+schema_version: 1
+
+snapshot:
+  target_tokens_min: 4000
+  target_tokens_max: 7500
+  warn_tokens_max: 8000
+  compile_sla_seconds: 3.0
+
+mcp:
+  query_timeout_seconds: 5.0
+  max_rows: 200
+  circuit_breaker:
+    max_calls_per_5min: 25
+    max_tokens_per_day: 500000
+
+dedup:
+  payment_order_window_seconds: 300
+  merchant_similarity_floor: 0.80
+  screen_day_cutoff_hour: 4
+
+analytics:
+  recurring_fee_min_years: 2
+  quota_warn_hours: 72.0
+  brokerage_benchmark_rate: 0.0001
+  sleep_deep_drop_alert_pct: 25.0
+  hrv_drop_alert_pct: 20.0

@@ -19,6 +19,7 @@ Codex should complete the local setup interactively. The tracked manifests ship 
 | `intelligence` | High value changes tied to selected context |
 | `investment-specialist` | Cross-market research de-hydration, deterministic quant scans, and falsifiable thesis tracking |
 | `librarian` | Reading capture and provenance search |
+| `personal-data-sync` | Personal Data Full Sync (PDFS): local-first Medallion store, L4/L5 security sanitization, panorama snapshot compiler, and read-only MCP tools |
 | `personal-historian` | Personal event cards and period summaries |
 | `red-team` | Adversarial review on request |
 | `serendipity` | Cross-context connections |

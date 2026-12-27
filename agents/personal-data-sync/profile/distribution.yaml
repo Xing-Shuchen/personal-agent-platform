@@ -1,0 +1,25 @@
+# 告警路由分级声明（不含任何私人账号 ID）。
+schema_version: 1
+
+agent: personal-data-sync
+
+levels:
+  - level: P0
+    priority: 95
+    quiet_hours_override: true
+    triggers:
+      - L5 凭据误入隔离告警（quarantine）
+      - pds-mcp 熔断器触发（5分钟超25次调用或单日超500k Tokens）
+      - 信用卡还款日逾期预警
+  - level: P1
+    priority: 80
+    quiet_hours_override: false
+    triggers:
+      - 每日 09:00 跨维薅羊毛/降本/AI 配额重置早报（限 Top 5）
+      - 每日 07:35 生理恢复骤降与熬夜归因重排建议
+      - 数据源连续失败 >= 5 次或超 SLA 断流告警
+
+suppressed_locally:
+  - 常规 15 分钟无新增记录的增量同步
+  - 凌晨 04:30 常规快照重编译
+  - 已被标记忽略的低价值小额优惠提醒
