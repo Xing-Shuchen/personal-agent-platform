@@ -135,3 +135,32 @@ def test_normal_match_stays_eligible_until_confirmed_delivery(index, tmp_path, k
             assert again["pair_key"] == row["pair_key"]
     assert not index.shadow_pack(kind, "after-receipt")[key]
     assert set(_counts(index).values()) == {(1, 1, 1)}
+
+
+def test_delivery_survives_semantic_fallback_and_a_prior_negative(index, tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    for path, body in [
+        ("1Project/plan.md", "greenhouse pollination airflow daylight cultivation " * 5),
+        ("2Area/41 新闻及事件/news.md", "---\nthread_id: t\n---\n" + "railway hillside carriage station " * 5),
+    ]:
+        note = vault / path
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text(body)
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "1")
+    monkeypatch.setattr(cognition, "embedding", lambda _: (cognition.TRANSFORMER_MODEL_ID, [1.0, 0.0]))
+    index.build(vault)
+    row, = index.shadow_pack("intelligence", "first")["matches"]
+    assert row["retrieval"]["channels"][0] == "semantic"
+    candidate = row["candidate_id"]
+    index.complete_retrieval(run_id="first", agent="intelligence", decisions=[
+        {"candidate_id": candidate, "status": "rejected", "reason_code": "LEXICAL_COLLISION",
+         "decision_version": 3}])
+    for _ in range(2):
+        index.complete_retrieval(run_id="first", agent="intelligence", decisions=[
+            {"candidate_id": candidate, "status": "delivered"}])
+    assert set(_counts(index).values()) == {(1, 1, 1)}
+    assert not _state(index)
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    fallback = index.shadow_pack("intelligence", "fallback")
+    assert fallback["matches"] == []
+    assert fallback["excluded"]["duplicate"] == 1

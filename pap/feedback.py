@@ -9,7 +9,7 @@ import sqlite3
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
-from .retrieval import update_cooldown
+from .retrieval import pair_family_key, update_cooldown
 
 
 DDL = """
@@ -142,7 +142,7 @@ def complete(db: sqlite3.Connection, run_id: str, agent: str, decisions: Iterabl
         status = {"accept": "accepted", "reject": "rejected"}.get(status, status)
         version = decision.get("decision_version", 1)
         if (not candidate or status not in {"accepted", "delivered", "rejected"}
-                or type(version) is not int or not 1 <= version < 2**63):
+                or type(version) is not int or not 1 <= version < 2**63 - 1):
             continue
         old = db.execute(
             """SELECT status,decision_version FROM current_feedback
@@ -150,7 +150,9 @@ def complete(db: sqlite3.Connection, run_id: str, agent: str, decisions: Iterabl
         previous = old["status"] if old else None
         if previous == "delivered":
             continue  # a confirmed external delivery is a fact
-        if old and previous == "accepted" and status == "delivered" and "decision_version" not in decision:
+        if old and status == "delivered" and "decision_version" not in decision:
+            # An unversioned transport receipt supersedes the latest judgement.
+            # The final signed SQLite integer is reserved for this transition.
             version = old["decision_version"] + 1
         if old and version <= old["decision_version"]:
             continue
@@ -167,8 +169,13 @@ def complete(db: sqlite3.Connection, run_id: str, agent: str, decisions: Iterabl
         for family in families:
             _count_family(db, family, at, previous, status)
         if status == "delivered" and pair:
-            db.execute("""INSERT OR IGNORE INTO delivered_connections(pair_key,observed_at,metadata_json)
-                          VALUES(?,?,?)""", (pair, at, json.dumps({"run_id": run_id, "agent": agent})))
+            # Rejections are channel-specific. A delivery applies to the same
+            # two evidence families even if a future recall uses another channel.
+            canonical = pair_family_key(*families) if len(families) == 2 else None
+            db.execute("""INSERT OR IGNORE INTO delivered_connections(
+                              pair_key,canonical_ref,observed_at,metadata_json)
+                          VALUES(?,?,?,?)""",
+                       (pair, canonical, at, json.dumps({"run_id": run_id, "agent": agent})))
         changed = True
     for row in db.execute("SELECT status FROM current_feedback WHERE run_id=? AND decision_version IS NOT NULL",
                           (run_id,)):

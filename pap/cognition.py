@@ -214,6 +214,7 @@ CREATE TABLE IF NOT EXISTS derivations (derived_evidence_id TEXT NOT NULL, sourc
 CREATE TABLE IF NOT EXISTS links (left_evidence_id TEXT NOT NULL, right_ref TEXT NOT NULL, relation TEXT NOT NULL, generation_id INTEGER NOT NULL, PRIMARY KEY(left_evidence_id, right_ref, relation));
 CREATE TABLE IF NOT EXISTS retrieval_runs (retrieval_run_id TEXT PRIMARY KEY, index_generation INTEGER NOT NULL, metadata_json TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS delivered_connections (pair_key TEXT PRIMARY KEY, external_ref TEXT, canonical_ref TEXT, observed_at TEXT NOT NULL, metadata_json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS delivered_family_pair ON delivered_connections(canonical_ref);
 CREATE TABLE IF NOT EXISTS watch_hypotheses (watch_hypothesis_id TEXT PRIMARY KEY, status TEXT NOT NULL, prior_evidence_id TEXT NOT NULL, prior_kind TEXT NOT NULL, metadata_json TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence_family_state (family_id TEXT PRIMARY KEY, last_explored_at TEXT, explore_count INTEGER NOT NULL DEFAULT 0, last_llm_seen_at TEXT, llm_seen_count INTEGER NOT NULL DEFAULT 0, accepted_count INTEGER NOT NULL DEFAULT 0, delivered_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cooldown_state (scope_kind TEXT NOT NULL, scope_key TEXT NOT NULL, reason_code TEXT NOT NULL, reject_count INTEGER NOT NULL DEFAULT 0, cooldown_until TEXT, penalty REAL NOT NULL DEFAULT 0, last_reject_at TEXT, last_positive_at TEXT, PRIMARY KEY(scope_kind, scope_key, reason_code));
@@ -617,11 +618,13 @@ class Index:
     ) -> str | None:
         """Apply the same eligibility rules to ordinary and exploratory recall."""
         channels = features.recall_channels
-        key = pair_family_key(left["evidence_family_id"], right["evidence_family_id"], channels[0])
+        families = left["evidence_family_id"], right["evidence_family_id"]
+        key = pair_family_key(*families, channels[0])
+        canonical = pair_family_key(*families)
         flags = self.retrieval_flags()
         reason = hard_filter(left, right, features) if flags["candidate_retrieval_hard_filter_enabled"] else None
         if not reason and (key in seen or self.db.execute(
-            "SELECT 1 FROM delivered_connections WHERE pair_key=?", (key,),
+            "SELECT 1 FROM delivered_connections WHERE pair_key=? OR canonical_ref=?", (key, canonical),
         ).fetchone()):
             reason = "DUPLICATE"
         if not reason and flags["candidate_retrieval_cooldown_enabled"]:
