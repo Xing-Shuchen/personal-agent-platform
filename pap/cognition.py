@@ -27,8 +27,8 @@ from pap.retrieval import (TRANSFORMER_MODEL_ID, cosine, embedding, hard_filter,
 
 import yaml
 
-SCHEMA_VERSION = "2"
-SCANNER_VERSION = "1"
+SCHEMA_VERSION = "3"
+SCANNER_VERSION = "2"
 SEGMENTER_VERSION = "markdown-heading-v1"
 PROVENANCE_RULES_VERSION = "1"
 MAX_RESULT_LIMIT = 20
@@ -206,7 +206,7 @@ def _run_baseline(agent: str) -> dict[str, Any]:
 DDL = """
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS index_generations (generation_id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, completed_at TEXT, status TEXT NOT NULL, scanner_version TEXT NOT NULL, schema_version TEXT NOT NULL, errors_json TEXT NOT NULL DEFAULT '[]', counts_json TEXT NOT NULL DEFAULT '{}');
-CREATE TABLE IF NOT EXISTS documents (document_id TEXT PRIMARY KEY, current_path TEXT UNIQUE NOT NULL, source_type TEXT, intrinsic_id TEXT, content_hash TEXT NOT NULL, normalized_hash TEXT NOT NULL, current_revision INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, metadata_json TEXT NOT NULL, timestamps_json TEXT NOT NULL, file_mtime REAL, generation_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS documents (document_id TEXT PRIMARY KEY, current_path TEXT UNIQUE NOT NULL, source_type TEXT, intrinsic_id TEXT, content_hash TEXT NOT NULL, normalized_hash TEXT NOT NULL, current_revision INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, metadata_json TEXT NOT NULL, timestamps_json TEXT NOT NULL, file_mtime REAL, generation_id INTEGER NOT NULL, projection_version TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS documents_intrinsic_id ON documents(intrinsic_id) WHERE intrinsic_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS document_revisions (document_id TEXT NOT NULL, revision INTEGER NOT NULL, content_hash TEXT NOT NULL, normalized_hash TEXT NOT NULL, indexed_at TEXT NOT NULL, generation_id INTEGER NOT NULL, PRIMARY KEY(document_id, revision));
 CREATE TABLE IF NOT EXISTS evidence_units (evidence_id TEXT PRIMARY KEY, evidence_family_id TEXT NOT NULL, evidence_revision INTEGER NOT NULL, document_id TEXT NOT NULL, source_path TEXT NOT NULL, source_type TEXT NOT NULL, voice TEXT NOT NULL, origin_type TEXT NOT NULL, assertion_kind TEXT NOT NULL, authority_class TEXT NOT NULL, heading_path TEXT NOT NULL, span_start INTEGER NOT NULL, span_end INTEGER NOT NULL, block_anchor TEXT, text TEXT NOT NULL, content_hash TEXT NOT NULL, normalized_hash TEXT NOT NULL, timestamps_json TEXT NOT NULL, maturity TEXT, sensitivity TEXT NOT NULL, confidence REAL, is_derived INTEGER NOT NULL, already_synthesized INTEGER NOT NULL, retrieval_only INTEGER NOT NULL, requires_source_verification INTEGER NOT NULL, field_provenance_json TEXT NOT NULL, segmenter_version TEXT NOT NULL, extractor_version TEXT NOT NULL, schema_version TEXT NOT NULL, generation_id INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1);
@@ -234,6 +234,12 @@ class Index:
         # evidence read) are expected; wait out short writer windows.
         self.db.execute("PRAGMA busy_timeout = 10000")
         self.db.executescript(DDL)
+        if not any(col[1] == "projection_version" for col in self.db.execute("PRAGMA table_info(documents)")):
+            try:
+                self.db.execute("ALTER TABLE documents ADD COLUMN projection_version TEXT")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc):
+                    raise
         try:
             self.db.execute("ALTER TABLE candidate_rejections ADD COLUMN anchor_refs_json TEXT NOT NULL DEFAULT '[]'")
         except sqlite3.OperationalError:
@@ -306,6 +312,7 @@ class Index:
         if dry_run: return {"candidates": len(files), "dry_run": True}
         seen: set[str] = set(); skipped = failed = 0
         embeddings_enabled = self.retrieval_flags()["candidate_retrieval_embeddings_enabled"]
+        version = json.dumps([SCHEMA_VERSION, SCANNER_VERSION, SEGMENTER_VERSION, PROVENANCE_RULES_VERSION])
         try:
             # BEGIN IMMEDIATE lives inside the try on purpose: lock contention
             # with a concurrent build must be recorded as a FAILED generation
@@ -335,11 +342,57 @@ class Index:
                 # for every source-material file attached to that Thread.
                 intrinsic = next((f"{k}:{meta[k]}" for k in ("id", "source_id", "yinxiang_guid", "zotero-key", "event_id", "thread_id") if meta.get(k)), None)
                 doc_id = self._document_id(vault, path, intrinsic, content_hash); seen.add(doc_id)
-                old = self.db.execute("SELECT content_hash,current_revision,deleted FROM documents WHERE document_id=?", (doc_id,)).fetchone()
-                if old and not old["deleted"] and old["content_hash"] == content_hash:
-                    self.db.execute("UPDATE documents SET current_path=?,deleted=0,file_mtime=?,generation_id=? WHERE document_id=?", (path, after.st_mtime, generation, doc_id)); skipped += 1; continue
-                rev = (old["current_revision"] + 1) if old else 1; c = classify(path, meta, body); ts = {k: timestamp(meta.get(k), "frontmatter") for k in ("occurred_at","recorded_at","created","published_at","observed_at","updated_at")}; ts["indexed_at"] = timestamp(now(), "system"); ts["file_mtime"] = timestamp(datetime.fromtimestamp(after.st_mtime, timezone.utc).isoformat(), "filesystem")
-                self.db.execute("INSERT INTO documents(document_id,current_path,source_type,intrinsic_id,content_hash,normalized_hash,current_revision,deleted,metadata_json,timestamps_json,file_mtime,generation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(document_id) DO UPDATE SET current_path=excluded.current_path,source_type=excluded.source_type,intrinsic_id=excluded.intrinsic_id,content_hash=excluded.content_hash,normalized_hash=excluded.normalized_hash,current_revision=excluded.current_revision,deleted=0,metadata_json=excluded.metadata_json,timestamps_json=excluded.timestamps_json,file_mtime=excluded.file_mtime,generation_id=excluded.generation_id", (doc_id,path,c["source_type"],intrinsic,content_hash,normalized_hash,rev,0,json.dumps(meta,default=str,ensure_ascii=False),json.dumps(ts,ensure_ascii=False),after.st_mtime,generation))
+                old = self.db.execute(
+                    "SELECT current_path, content_hash, current_revision, deleted, intrinsic_id, "
+                    "projection_version FROM documents WHERE document_id=?", (doc_id,),
+                ).fetchone()
+                c = classify(path, meta, body)
+                if (old and not old["deleted"] and old["content_hash"] == content_hash
+                        and old["projection_version"] == version and old["intrinsic_id"] == intrinsic
+                        and (old["current_path"] == path or (
+                            Path(old["current_path"]).parent == Path(path).parent
+                            and classify(old["current_path"], meta, body) == c))):
+                    # Same-adapter filename change: keep the evidence IDs, but
+                    # change both the returned path and FTS's indexed tokens.
+                    if old["current_path"] != path:
+                        self.db.execute(
+                            "UPDATE evidence_fts SET source_path=? WHERE evidence_id IN "
+                            "(SELECT evidence_id FROM evidence_units WHERE document_id=? AND active=1)",
+                            (path, doc_id),
+                        )
+                        self.db.execute(
+                            "UPDATE evidence_units SET source_path=? WHERE document_id=? AND active=1",
+                            (path, doc_id),
+                        )
+                    self.db.execute(
+                        "UPDATE documents SET current_path=?,file_mtime=?,generation_id=? WHERE document_id=?",
+                        (path, after.st_mtime, generation, doc_id),
+                    )
+                    skipped += 1
+                    continue
+                # Path-based adapters also determine segment-level authorship
+                # and permissions. Rebuild legacy projections on their first scan.
+                rev = old["current_revision"] + 1 if old else 1
+                ts = {k: timestamp(meta.get(k), "frontmatter") for k in (
+                    "occurred_at", "recorded_at", "created", "published_at", "observed_at", "updated_at",
+                )}
+                ts["indexed_at"] = timestamp(now(), "system")
+                ts["file_mtime"] = timestamp(datetime.fromtimestamp(after.st_mtime, timezone.utc).isoformat(), "filesystem")
+                self.db.execute(
+                    """INSERT INTO documents(document_id,current_path,source_type,intrinsic_id,content_hash,
+                           normalized_hash,current_revision,deleted,metadata_json,timestamps_json,file_mtime,
+                           generation_id,projection_version)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(document_id) DO UPDATE SET current_path=excluded.current_path,
+                           source_type=excluded.source_type,intrinsic_id=excluded.intrinsic_id,
+                           content_hash=excluded.content_hash,normalized_hash=excluded.normalized_hash,
+                           current_revision=excluded.current_revision,deleted=0,metadata_json=excluded.metadata_json,
+                           timestamps_json=excluded.timestamps_json,file_mtime=excluded.file_mtime,
+                           generation_id=excluded.generation_id,projection_version=excluded.projection_version""",
+                    (doc_id, path, c["source_type"], intrinsic, content_hash, normalized_hash, rev, 0,
+                     json.dumps(meta, default=str, ensure_ascii=False), json.dumps(ts, ensure_ascii=False),
+                     after.st_mtime, generation, version),
+                )
                 self.db.execute("INSERT OR REPLACE INTO document_revisions VALUES(?,?,?,?,?,?)", (doc_id,rev,content_hash,normalized_hash,now(),generation))
                 self.db.execute("UPDATE evidence_units SET active=0 WHERE document_id=?", (doc_id,))
                 for unit in segments(body, base):
@@ -347,7 +400,7 @@ class Index:
                     unit_c = typed_unit(path, meta, unit, c)
                     anchor = f"h{unit.ordinal}"; family = "evf_" + digest(doc_id + anchor)[:24]; evidence_id = family + f":r{rev}"; synth = int(unit_c.pop("already_synthesized", 0) or ("对影成" in unit.heading)); field = {"classification":"source_adapter","heading_path":"markdown_structure","spans":"markdown_structure","timestamps":"frontmatter","permissions":"deterministic_rule"}
                     derived = int(unit_c["source_type"] == "world_historian_thread" or any(x in unit.heading.lower() for x in ("weekly", "monthly", "周报", "月报", "总结")))
-                    self.db.execute("INSERT INTO evidence_units VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (evidence_id,family,rev,doc_id,path,unit_c["source_type"],unit_c["voice"],unit_c["origin_type"],unit_c["assertion_kind"],"conservative",unit.heading,unit.start,unit.end,anchor,unit.text,digest(unit.text),digest(normalize(unit.text)),json.dumps(ts,ensure_ascii=False),str(meta.get("status") or ""),str(meta.get("sensitivity") or "S1_personal"),None,derived,synth,unit_c["retrieval_only"],unit_c["requires_source_verification"],json.dumps({"fields":field,"permissions":permissions(unit_c)},ensure_ascii=False),SEGMENTER_VERSION,"typed-rules-v1",SCHEMA_VERSION,generation,1))
+                    self.db.execute("INSERT INTO evidence_units VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (evidence_id,family,rev,doc_id,path,unit_c["source_type"],unit_c["voice"],unit_c["origin_type"],unit_c["assertion_kind"],"conservative",unit.heading,unit.start,unit.end,anchor,unit.text,digest(unit.text),digest(normalize(unit.text)),json.dumps(ts,ensure_ascii=False),str(meta.get("status") or ""),str(meta.get("sensitivity") or "S1_personal"),None,derived,synth,unit_c["retrieval_only"],unit_c["requires_source_verification"],json.dumps({"fields":field,"permissions":permissions(unit_c)},ensure_ascii=False),SEGMENTER_VERSION,f"typed-rules-v{PROVENANCE_RULES_VERSION}",SCHEMA_VERSION,generation,1))
                     if embeddings_enabled:
                         # PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED=0 must also
                         # disable build-time embedding, not only the pair lookup.

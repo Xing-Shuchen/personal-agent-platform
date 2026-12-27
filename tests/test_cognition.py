@@ -133,3 +133,88 @@ def test_index_reads_emit_database_read_actions_when_pap_runtime_is_explicit(tmp
     assert events and {event["phase"] for event in events} == {"started", "completed"}
     reads = ledger.query(event="pap.filesystem.read")
     assert reads and {event["phase"] for event in reads} == {"started", "completed"}
+
+
+@pytest.mark.parametrize("destination", [
+    "Clippings/b.md", "2Area/WeRead Notes/title.md", "Dairies/2026/entry.md",
+    "印象笔记/scan.md", "other/moved.md", "1Project/README.md",
+])
+def test_move_rebuilds_permissions_and_matches_clean_index(tmp_path, monkeypatch, destination):
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    vault = tmp_path / "vault"
+    source = write(vault, "1Project/a.md", "# 划线评论\nalpha example\n# 决策\nother text\n")
+    idx = Index(tmp_path / "incremental.db")
+    fresh = Index(tmp_path / "clean.db")
+    try:
+        idx.build(vault)
+        initial = idx.get(idx.search("alpha")[0]["evidence_id"])
+        target = vault / destination
+        target.parent.mkdir(exist_ok=True, parents=True)
+        source.rename(target)
+        idx.build(vault)
+        fresh.build(vault)
+        hit = idx.get(idx.search("alpha")[0]["evidence_id"])
+        assert hit["source_path"] == destination
+        assert hit["document_id"] == initial["document_id"]
+        assert hit["evidence_family_id"] == initial["evidence_family_id"]
+        projection = (
+            "SELECT source_path, source_type, voice, origin_type, assertion_kind, "
+            "requires_source_verification, field_provenance_json FROM evidence_units ORDER BY block_anchor"
+        )
+        assert idx.db.execute(projection).fetchall() == fresh.db.execute(projection).fetchall()
+        assert {r[0] for r in idx.db.execute("SELECT source_path FROM evidence_fts")} == {destination}
+        assert idx.build(vault)["skipped"] == 1
+    finally:
+        idx.close()
+        fresh.close()
+
+
+def test_same_directory_rename_keeps_evidence_and_rule_change_invalidates_cache(tmp_path, monkeypatch):
+    from pap import cognition
+
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    vault = tmp_path / "vault"
+    original = write(vault, "1Project/original.md", "marker for search")
+    idx = Index(tmp_path / "index.sqlite")
+    try:
+        idx.build(vault)
+        initial = idx.search("marker")[0]["evidence_id"]
+        original.rename(original.with_name("renamed.md"))
+        idx.build(vault)
+        assert idx.get(initial)["source_path"] == "1Project/renamed.md"
+        assert idx.db.execute("SELECT source_path FROM evidence_fts").fetchone()[0] == "1Project/renamed.md"
+        assert idx.search("renamed")[0]["evidence_id"] == initial
+        assert not idx.search("original")
+        for key in ("SCANNER_VERSION", "SEGMENTER_VERSION", "PROVENANCE_RULES_VERSION"):
+            monkeypatch.setattr(cognition, key, "next")
+            assert idx.build(vault)["skipped"] == 0
+            assert idx.build(vault)["skipped"] == 1
+        assert idx.get(initial) is None
+        assert idx.status()["evidence_units"] == idx.status()["fts"] == 1
+    finally:
+        idx.close()
+
+
+def test_first_build_repairs_a_legacy_move_already_cached_at_the_new_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAP_CANDIDATE_RETRIEVAL_EMBEDDINGS_ENABLED", "0")
+    vault, db_path = tmp_path / "vault", tmp_path / "old.sqlite"
+    source = write(vault, "1Project/a.md", "previously authored")
+    idx = Index(db_path)
+    idx.build(vault)
+    before = idx.get(idx.search("authored")[0]["evidence_id"])
+    (vault / "Clippings").mkdir()
+    source.rename(vault / "Clippings/a.md")
+    idx.db.execute("ALTER TABLE documents DROP COLUMN projection_version")
+    idx.db.execute("UPDATE documents SET current_path='Clippings/a.md'")
+    idx.db.commit()
+    idx.close()
+    idx = Index(db_path)
+    try:
+        assert idx.build(vault)["skipped"] == 0
+        after = idx.get(idx.search("authored")[0]["evidence_id"])
+        assert after["document_id"] == before["document_id"]
+        assert after["voice"] == "external" and after["source_path"] == "Clippings/a.md"
+        assert not after["field_provenance"]["permissions"]["supports_user_belief"]
+        assert idx.build(vault)["skipped"] == 1
+    finally:
+        idx.close()
