@@ -292,6 +292,8 @@ class PDSMCPToolbox:
             "redacted_summary": row["redacted_summary"],
             "bronze_excerpt": excerpt,
         }
+        if row["entity_type"] == "daily_health_summary":
+            payload_obj["source_refs"] = json.loads(row["payload_json"]).get("source_refs", [raw_ref])
         safe_json, audit = self.gateway.sanitize_and_audit(
             json.dumps(payload_obj, ensure_ascii=False),
             session_profile=session_profile,

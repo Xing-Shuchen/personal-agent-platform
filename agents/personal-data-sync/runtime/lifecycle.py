@@ -116,6 +116,7 @@ def _commit_forget(
             ids = json.dumps(list(targets))
             selected = "SELECT value FROM json_each(:ids)"
             edits = bronze.plan_purge(layout.root, conn, targets) if purge_bronze else []
+            bronze.rebase_step_sources(conn, edits)
             moved = {rid: move for edit in edits for rid, move in edit.moved.items()}
             upgraded = {rid: key for edit in edits for rid, key in edit.legacy_keys.items()}
             if moved:

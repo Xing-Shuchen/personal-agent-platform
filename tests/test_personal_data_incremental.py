@@ -212,3 +212,68 @@ def test_imap_failed_folder_reports_partial_progress_and_isolates_backoff(store,
     cli = import_module(f"{runtime}.cli")
     monkeypatch.delenv("DEMO_MAIL")
     assert cli.main(["--pds-root", str(layout.root), "sync-imap", "--no-ingest"]) == 1
+
+
+def _step(hour, steps, device="phone"):
+    return json.dumps(dict(occurred_at=f"2026-02-11T{hour}:00+08:00", entity_type="step_bucket",
+                           device_type=device, steps=steps)) + "\n"
+
+
+def _daily(conn):
+    rows = conn.execute("SELECT * FROM records WHERE entity_type='daily_health_summary' AND status='active'").fetchall()
+    assert len(rows) == 1
+    return rows[0], json.loads(rows[0]["payload_json"])
+
+
+def test_step_recalculation_matches_a_full_rebuild_and_does_not_revive_hidden_days(store, tmp_path):
+    layout, conn, _ = store
+    phone = layout.health_dir / "phone.jsonl"
+    phone.write_text(_step("09:00", 100))
+    assert ingestors.ingest_health_jsonl(*store)["inserted"] == 1
+    original, _ = _daily(conn)
+    phone.write_text(phone.read_text() + _step("10:05", 200))
+    assert ingestors.ingest_health_jsonl(*store)["updated"] == 1
+    row, payload = _daily(conn)
+    assert row["record_id"] == original["record_id"] and payload["steps"] == 300
+    watch = layout.health_dir / "watch.jsonl"
+    watch.write_text(_step("09:09", 175, "watch"))
+    assert ingestors.ingest_health_jsonl(*store)["updated"] == 1
+    row, payload = _daily(conn)
+    assert payload["steps"] == 375 and payload["buckets_count"] == 2
+    refs = ["bronze/health/watch.jsonl#L1", "bronze/health/phone.jsonl#L2"]
+    assert payload["source_refs"] == refs and row["source_raw_ref"] == refs[0]
+    tools = import_module(f"{runtime}.mcp_tools").PDSMCPToolbox(layout)
+    assert tools.pds_get_record_lineage(row["record_id"])["source_refs"] == refs
+    assert ingestors.ingest_health_jsonl(*store)["updated"] == 0
+    assert dict(_daily(conn)[0]) == dict(row)
+    rebuilt, fresh = db.initialize(tmp_path / "fresh")
+    try:
+        for source in (phone, watch):
+            (rebuilt.health_dir / source.name).write_bytes(source.read_bytes())
+        ingestors.ingest_health_jsonl(rebuilt, fresh, security.SecretScanner(rebuilt.secret_patterns_toml))
+        assert _daily(fresh)[1] == payload
+    finally:
+        fresh.close()
+    lifecycle.forget_records(layout, conn, record_id=row["record_id"])
+    watch.write_text(_step("09:09", 180, "watch"))
+    assert ingestors.ingest_health_jsonl(*store)["updated"] == 0
+    assert not conn.execute("SELECT 1 FROM records WHERE status='active'").fetchone()
+
+
+def test_step_lineage_rebases_every_contributing_row_after_sleep_purge(store):
+    layout, conn, _ = store
+    first = layout.health_dir / "a.jsonl"
+    second = layout.health_dir / "b.jsonl"
+    first.write_text(_step("09:00", 10))
+    second.write_text(json.dumps({"occurred_at": "2026-02-11T08:00:00+08:00", "duration_s": 300,
+                                  "entity_type": "sleep_session", "native_id": "sleep"}) + "\n"
+                      + _step("10:00", 20) + _step("11:00", 30))
+    ingestors.ingest_health_jsonl(*store)
+    sleep_id = conn.execute("SELECT record_id FROM records WHERE entity_type='sleep_session'").fetchone()[0]
+    lifecycle.forget_records(layout, conn, record_id=sleep_id, purge_bronze=True)
+    row, payload = _daily(conn)
+    assert payload["source_refs"] == [
+        "bronze/health/a.jsonl#L1", "bronze/health/b.jsonl#L1", "bronze/health/b.jsonl#L2"]
+    assert payload["steps"] == 60
+    assert ingestors.ingest_health_jsonl(*store)["updated"] == 0
+    assert _daily(conn)[0]["record_id"] == row["record_id"]

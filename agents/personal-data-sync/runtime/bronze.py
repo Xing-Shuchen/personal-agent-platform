@@ -120,6 +120,7 @@ class FileEdit(NamedTuple):
     after: bytes | None
     moved: dict[str, MovedRecord]
     legacy_keys: dict[str, str]
+    bucket_refs: dict[str, str | None]
 
 
 def _legacy_match(row: sqlite3.Row, path: Path, text: str, unit: Unit) -> bool:
@@ -167,7 +168,7 @@ def _edit_file(path: Path, rel: str, rows: list[sqlite3.Row], targets: set[str])
                 msg_id = (header.get("Message-ID") or "").strip("<> ")
                 matches = bool(msg_id) and msg_id == row["source_native_id"]
             if matches:
-                return FileEdit(path, original, None, {}, {})
+                return FileEdit(path, original, None, {}, {}, {})
     channel = {".jsonl": "syncthing_jsonl", ".csv": "csv_drop", ".ics": "caldav_ics"}.get(path.suffix)
     if not channel:
         raise ValueError(f"cannot safely purge shared or unverified source: {rel}")
@@ -234,7 +235,29 @@ def _edit_file(path: Path, rel: str, rows: list[sqlite3.Row], targets: set[str])
                 ref = row["source_raw_ref"]
                 unit = by_anchor[ref.removeprefix(rel + "#")]
                 legacy_keys[rid] = unit.anonymous_key(row["source_system"], ref)
-    return FileEdit(path, original, "".join(parts).encode("utf-8"), moved, legacy_keys)
+    # Most contributing step buckets have no individual Silver row. They
+    # still move when a sleep session in the same file is erased.
+    bucket_refs: dict[str, str | None] = {}
+    if rel.startswith("bronze/health/") and path.suffix == ".jsonl":
+        bucket_refs = {f"{rel}#{old}": f"{rel}#{new}" for old, new in surviving.items() if old != new}
+        bucket_refs.update({f"{rel}#{anchor}": None for anchor in remove})
+    return FileEdit(path, original, "".join(parts).encode("utf-8"), moved, legacy_keys, bucket_refs)
+
+
+def rebase_step_sources(conn: sqlite3.Connection, edits: list[FileEdit]) -> None:
+    mapping = {ref: new for edit in edits for ref, new in edit.bucket_refs.items()}
+    if not mapping:
+        return
+    for row in conn.execute("SELECT record_id,payload_json FROM records WHERE entity_type='daily_health_summary'"):
+        payload = json.loads(row["payload_json"])
+        refs = payload.get("source_refs", [])
+        rebased = [mapping.get(ref, ref) for ref in refs]
+        if None in rebased:
+            raise ValueError("cannot remove a source shared with a daily step summary")
+        if rebased != refs:
+            payload["source_refs"] = rebased
+            conn.execute("UPDATE records SET payload_json=? WHERE record_id=?",
+                         (json.dumps(payload, ensure_ascii=False), row["record_id"]))
 
 
 def plan_purge(root: Path, conn: sqlite3.Connection, targets: dict[str, str]) -> list[FileEdit]:

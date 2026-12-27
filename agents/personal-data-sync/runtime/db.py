@@ -523,6 +523,45 @@ def insert_record(
     return True, "inserted"
 
 
+def upsert_projection(
+    conn: sqlite3.Connection, record: dict[str, Any], *, tombstones_db: Path,
+) -> str:
+    """Refresh a rebuildable fact in place, preserving citations and user withdrawals."""
+    if record["entity_type"] != "daily_health_summary":
+        raise ValueError("only rebuildable projections can be updated in place")
+    validate_record(record)
+    source = record["source"]
+    gov = record["governance"]
+    ts = record["timestamps"]
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        old = conn.execute("SELECT * FROM records WHERE dedup_key=?", (gov["dedup_key"],)).fetchone()
+        if old is None:
+            inserted, _ = insert_record(conn, record, tombstones_db=tombstones_db, commit=False)
+            return "inserted" if inserted else "duplicates"
+        if (old["entity_type"] != record["entity_type"] or old["source_system"] != source["system"]
+                or old["status"] not in {"active", "superseded"}):
+            return "duplicates"
+        fields = {
+            "occurred_at": ts["occurred_at"], "ended_at": ts.get("ended_at"),
+            "occurred_at_utc_ms": to_utc_ms(parse_iso_datetime(ts["occurred_at"], ts["timezone"])),
+            "logical_date": ts["logical_date"], "timezone": ts["timezone"],
+            "source_raw_ref": source["raw_ref"], "source_ingestor_version": source["ingestor_version"],
+            "redacted_summary": record["redacted_summary"], "status": gov["status"],
+            "tags_json": json.dumps(record["tags"], ensure_ascii=False),
+            "payload_json": json.dumps(record["payload"], ensure_ascii=False),
+        }
+        if all(old[key] == value for key, value in fields.items()):
+            return "duplicates"
+        assignments = ", ".join(f"{key}=:{key}" for key in fields)
+        conn.execute(
+            f"UPDATE records SET {assignments}, ingested_at=:ingested_at WHERE record_id=:record_id",
+            {**fields, "ingested_at": ts["ingested_at"], "record_id": old["record_id"]},
+        )
+        return "updated"
+
+
 def upsert_with_arbitration(
     conn: sqlite3.Connection,
     existing_record_id: str,

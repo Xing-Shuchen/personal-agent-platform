@@ -650,12 +650,12 @@ def ingest_health_jsonl(
     tz_name: str = "Asia/Shanghai",
 ) -> dict[str, int]:
     """Ingest wearable sleep sessions and step buckets with multi-device arbitration (§3.2.2)."""
-    stats = {"inserted": 0, "duplicates": 0, "quarantined": 0}
+    stats = {"inserted": 0, "updated": 0, "duplicates": 0, "quarantined": 0}
     if not layout.health_dir.is_dir():
         return stats
 
     # Group 15-minute step buckets by (logical_date, bucket_start) to pick highest-priority device
-    step_buckets: dict[tuple[str, str], tuple[int, dict[str, Any], str]] = {}
+    step_buckets: dict[tuple[str, str], tuple[int, int, str, str]] = {}
 
     for jpath in sorted(layout.health_dir.rglob("*.jsonl")):
         raw_text = jpath.read_text(encoding="utf-8")
@@ -686,8 +686,8 @@ def ingest_health_jsonl(
                 dev_type = str(item.get("device_type") or "phone").lower()
                 prio = DEVICE_PRIORITY.get(dev_type, 3)
                 prev = step_buckets.get((day_key, bucket_key))
-                if prev is None or prio < prev[0]:
-                    step_buckets[(day_key, bucket_key)] = (prio, item, ref)
+                if prev is None or prio <= prev[0]:
+                    step_buckets[(day_key, bucket_key)] = (prio, int(item.get("steps") or 0), ref, unit.digest)
                 continue
 
             if etype == "sleep_session":
@@ -734,36 +734,33 @@ def ingest_health_jsonl(
                     stats["duplicates"] += 1
 
     # Aggregate arbitrated 15-minute step buckets into per-day summaries (never cross-device sum!)
-    daily_steps: dict[str, dict[str, Any]] = defaultdict(lambda: {"steps": 0, "buckets": 0, "refs": []})
-    for (day_key, _bucket), (_prio, item, ref) in sorted(step_buckets.items()):
-        daily_steps[day_key]["steps"] += int(item.get("steps") or 0)
-        daily_steps[day_key]["buckets"] += 1
-        if len(daily_steps[day_key]["refs"]) < 1:
-            daily_steps[day_key]["refs"].append(ref)
+    daily_steps: dict[str, dict[str, Any]] = defaultdict(lambda: {"steps": 0, "refs": [], "digests": []})
+    for (day_key, _bucket), (_prio, steps, ref, digest) in sorted(step_buckets.items()):
+        daily_steps[day_key]["steps"] += steps
+        daily_steps[day_key]["refs"].append(ref)
+        daily_steps[day_key]["digests"].append(digest)
 
     for day_key, agg in sorted(daily_steps.items()):
+        buckets = len(agg["refs"])
         rec = build_record(
             domain="health",
             entity_type="daily_health_summary",
-            occurred_at=f"{day_key}T23:59:00+08:00",
+            occurred_at=f"{day_key}T23:59:00",
             source_system="health_arbitrator",
             source_channel="syncthing_jsonl",
             native_id=f"steps_daily_{day_key}",
-            source_raw_ref=agg["refs"][0] if agg["refs"] else "bronze/health",
-            ingestor_version="health-sync/1.0.0",
+            source_raw_ref=agg["refs"][0],
+            ingestor_version="health-sync/1.1.0",
             sensitivity="L1",
             authority_tier=2,
             confidence=1.0,
-            redacted_summary=f"{day_key} 仲裁后日总步数 {agg['steps']} 步 ({agg['buckets']} 个15分钟时间桶)",
-            payload={"steps": agg["steps"], "buckets_count": agg["buckets"]},
+            redacted_summary=f"{day_key} 仲裁后日总步数 {agg['steps']} 步 ({buckets} 个15分钟时间桶)",
+            payload={"steps": agg["steps"], "buckets_count": buckets, "source_refs": agg["refs"],
+                     "source_version": hashlib.sha256("".join(agg["digests"]).encode()).hexdigest()},
             tags=["health", "steps", "arbitrated"],
             tz_name=tz_name,
         )
-        ok, _ = db.insert_record(conn, rec, tombstones_db=layout.tombstones_db)
-        if ok:
-            stats["inserted"] += 1
-        else:
-            stats["duplicates"] += 1
+        stats[db.upsert_projection(conn, rec, tombstones_db=layout.tombstones_db)] += 1
 
     db.record_sync_success(conn, "health_jsonl", "health")
     return stats
