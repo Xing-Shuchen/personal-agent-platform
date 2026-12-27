@@ -421,3 +421,13 @@ def test_series_cancellation_hides_detached_instances_only_in_its_calendar(store
     assert [event["title"] for event in _busy(store, start, end)] == [
         "Regular", "Regular", "Moved", "Moved",
     ]
+
+
+def test_configured_ingest_rules_load_on_all_supported_python_versions(tmp_path):
+    path = tmp_path / "rules.toml"
+    path.write_text('[[hard_block]]\nname = "sample"\npattern = "EXAMPLE"\n')
+    scanner = security.SecretScanner(path)
+    assert [rule[0] for rule in scanner.hard_rules] == ["sample"]
+    path.write_text("[[invalid")
+    with pytest.raises(ValueError):
+        security.SecretScanner(path)

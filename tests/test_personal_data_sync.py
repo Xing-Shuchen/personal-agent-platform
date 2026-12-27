@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import types
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1044,18 +1045,18 @@ def test_completed_erasure_retries_blocked_vacuum_without_rewriting_the_source(p
         return sqlite3.SQLITE_OK
 
     conn.set_authorizer(deny_vacuum)
-    try:
-        with pytest.raises(sqlite3.DatabaseError):
-            rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
-    finally:
-        conn.set_authorizer(None)
-    assert conn.execute("SELECT vacuum_pending FROM forget_maintenance").fetchone()[0] == 1
-    before = path.read_bytes()
-    assert b"first" not in before
-    result = rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
-    assert result["resumed"] and result["bronze_purged"] == 1
-    assert path.read_bytes() == before
-    assert not conn.execute("SELECT 1 FROM forget_maintenance").fetchone()
+    with pytest.raises(sqlite3.DatabaseError):
+        rt.lifecycle.forget_records(layout, conn, record_id=ids[0], purge_bronze=True)
+    conn.close()
+    # Exercise a real restart. Python 3.10 cannot unset an authorizer with None.
+    with closing(rt.db.initialize(layout.root)[1]) as reopened:
+        assert reopened.execute("SELECT vacuum_pending FROM forget_maintenance").fetchone()[0] == 1
+        before = path.read_bytes()
+        assert b"first" not in before
+        result = rt.lifecycle.forget_records(layout, reopened, record_id=ids[0], purge_bronze=True)
+        assert result["resumed"] and result["bronze_purged"] == 1
+        assert path.read_bytes() == before
+        assert not reopened.execute("SELECT 1 FROM forget_maintenance").fetchone()
 
 
 def test_forget_retries_failed_upgrade_without_unhiding_the_row(purge_store, monkeypatch):

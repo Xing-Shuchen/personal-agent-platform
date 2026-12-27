@@ -12,6 +12,7 @@ license = { text = "MIT" }
 dependencies = [
     "PyYAML>=6.0", "sentence-transformers>=5.0,<6", "jsonschema>=4.10,<5", "Pillow>=10,<12",
     "icalendar>=6.1,<7", "python-dateutil>=2.9,<3",
+    "tomli>=2,<3; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]

@@ -34,8 +34,8 @@ from zoneinfo import ZoneInfo
 
 try:
     import tomllib  # Python 3.11+
-except ImportError:  # pragma: no cover
-    tomllib = None  # type: ignore[assignment]
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 import yaml
 
@@ -206,10 +206,7 @@ class SecretScanner:
             if patterns_path and patterns_path.is_file()
             else DEFAULT_SECRET_PATTERNS_TOML
         )
-        if tomllib is not None:
-            parsed = tomllib.loads(raw_toml)
-        else:  # pragma: no cover
-            parsed = self._fallback_parse()
+        parsed = tomllib.loads(raw_toml)
         self.hard_rules: list[tuple[str, re.Pattern[str], str]] = [
             (r["name"], re.compile(r["pattern"]), r.get("severity", "high"))
             for r in parsed.get("hard_block", [])
@@ -218,10 +215,6 @@ class SecretScanner:
             (r["name"], re.compile(r["pattern"]))
             for r in parsed.get("scrub_inline", [])
         ]
-
-    @staticmethod
-    def _fallback_parse() -> dict[str, Any]:  # pragma: no cover
-        return {"hard_block": [], "scrub_inline": []}
 
     def scan_text(
         self,
