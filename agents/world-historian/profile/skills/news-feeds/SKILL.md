@@ -27,3 +27,11 @@ Four hourly batches use Google News RSS for committee domains and names,
 sharing the ordinary fetch, error reporting and source deduplication path.
 Use `feeds recent --politics` to include matching titles beyond the ordinary
 result limit. No file means no extra network requests.
+
+With `cadres: true`, one additional Google News search rotates among China
+Economic Net, People's Daily personnel news, CCDI and the Supreme People's
+Procuratorate. At 06, 12 and 18 local time, existing feed runs also check
+https://ccporg.org/events.json for seven calendar days of senior personnel
+leads. Set `ccporg: false` to disable the index. The RSS inbox stores the
+original link and event date (midnight China time is a date placeholder).
+The index's rank, identity and career fields require independent verification.

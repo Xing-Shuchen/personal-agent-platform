@@ -27,6 +27,7 @@ from typing import Any, Callable
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ccporg
 import politics
 from db import ChronicleError, _now, repo_root, stable_id
 
@@ -161,8 +162,8 @@ def ingest_feed(
     problems are reported in ``error`` and never raise.
     """
     try:
-        xml_text = fetch(feed_url)
-        entries = parse_feed(xml_text)
+        body = fetch(feed_url)
+        entries = ccporg.feed_entries(body) if feed_url == ccporg.URL else parse_feed(body)
     except Exception as exc:  # noqa: BLE001 — one bad feed must not kill the run
         return {"source": feed_name, "fetched": 0, "added": 0,
                 "error": f"{type(exc).__name__}: {exc}"}
@@ -179,10 +180,21 @@ def ingest_feed(
                 published = entry["published"]
                 content_hash = _content_hash(title, url, published)
                 identifier = stable_id("src", url, published, content_hash)
+                metadata = json.dumps({
+                    "feed": feed_name, "feed_url": feed_url,
+                    "summary": entry["summary"][:2000],
+                    **({"ccporg": entry["ccporg"]} if "ccporg" in entry else {}),
+                }, ensure_ascii=False)
                 row = conn.execute(
-                    "SELECT 1 FROM sources WHERE id = ?", (identifier,)
+                    "SELECT metadata_json FROM sources WHERE id = ?", (identifier,)
                 ).fetchone()
                 if row is not None:
+                    # Refresh supporting links without re-announcing the same event.
+                    if "ccporg" in entry and row[0] != metadata:
+                        conn.execute(
+                            "UPDATE sources SET metadata_json = ? WHERE id = ? AND publisher = ?",
+                            (metadata, identifier, feed_name),
+                        )
                     continue
                 conn.execute(
                     """INSERT INTO sources
@@ -190,10 +202,7 @@ def ingest_feed(
                         updated_at, fetched_at, content_hash, metadata_json, created_at)
                        VALUES (?, ?, ?, ?, 'rss', ?, ?, ?, ?, ?, ?)""",
                     (identifier, url, title, feed_name, published, published, now,
-                     content_hash, json.dumps({
-                         "feed": feed_name, "feed_url": feed_url,
-                         "summary": entry["summary"][:2000],
-                     }, ensure_ascii=False), now),
+                     content_hash, metadata, now),
                 )
                 added += 1
             conn.commit()
@@ -266,7 +275,7 @@ def ingest_all(conn: sqlite3.Connection, *, max_entries: int = 30,
         watch = politics.load_watch(repo_root())
         for source in politics.watch_sources(watch, datetime.now().hour):
             results.append(ingest_feed(conn, feed_name=source["name"], feed_url=source["url"],
-                                       fetch=lambda url: fetch_feed(url, timeout=8),
+                                       fetch=lambda url: fetch_feed(url, timeout=30 if url == ccporg.URL else 8),
                                        max_entries=max_entries))
     added = sum(r["added"] for r in results)
     errors = [r for r in results if r.get("error")]

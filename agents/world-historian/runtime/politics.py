@@ -1,12 +1,15 @@
 """Optional political discovery lanes on top of the Chronicle feed pipeline."""
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
 import yaml
+
+import ccporg
 
 
 def load_watch(root: Path) -> dict:
@@ -35,6 +38,15 @@ def watch_sources(config, hour):
         people = " OR ".join(f'"{name}"' for _, name, _, _ in batch)
         yield source(f"members-{hour % 4}", people)
     if config.get("cadres"):
+        if hour in (6, 12, 18) and config.get("ccporg", True):
+            yield dict(name=ccporg.PUBLISHER, kind="json", url=ccporg.URL)
+        lanes = (
+            ("地方人事", "site:district.ce.cn (任前公示 OR 履新 OR 任免)"),
+            ("党政任免", "site:renshi.people.com.cn (任免 OR 当选 OR 任职)"),
+            ("纪律处分", "site:ccdi.gov.cn (中管干部 OR 开除党籍)"),
+            ("职务犯罪", "site:spp.gov.cn (提起公诉 OR 决定逮捕)"),
+        )
+        yield source(*lanes[hour % len(lanes)], chinese=True)
         if hour % 2:
             yield source("任免", "site:news.cn 国务院任免国家工作人员", True)
         else:
@@ -57,7 +69,7 @@ CADRE = re.compile(
     r"中管干部|国务院任免|省部级|省级领导干部|副省长|省委书记|省委常委|副部长|"
     r"省政协.{0,4}副主席|省人大常委会.{0,4}副主任|中央纪委国家监委网站讯"
 )
-PERSONNEL = re.compile(r"任免|履新|任职|当选|出任|免去|被查|双开|处分|开除|调查|审查|宣判|公诉|落马")
+PERSONNEL = re.compile(r"任前公示|拟任|逮捕|任免|履新|任职|当选|出任|免去|被查|双开|处分|开除|调查|审查|宣判|公诉|落马")
 
 
 def candidates(conn, config, hours, limit=12):
@@ -73,13 +85,17 @@ def candidates(conn, config, hours, limit=12):
     cutoff = datetime.now(timezone.utc).timestamp() - hours * 3600
     hits = []
     for row in conn.execute("""
-        SELECT id, title, publisher, canonical_url, published_at, fetched_at, unixepoch(published_at) AS published_ts
+        SELECT id, title, publisher, canonical_url, published_at, fetched_at, metadata_json, unixepoch(published_at) AS published_ts
         FROM sources WHERE source_kind='rss' AND unixepoch(fetched_at) >= ?
         ORDER BY published_at DESC, fetched_at DESC, id
     """, (cutoff,)):
         title = row["title"]
         publisher = row["publisher"] or ""
-        if row["published_at"] and row["published_ts"] is not None and row["published_ts"] < cutoff:
+        indexed = publisher == ccporg.PUBLISHER
+        # The index only gives a calendar day. Keep it if that day overlaps
+        # the window, including notices first collected the next morning.
+        published = row["published_ts"]
+        if published is not None and published + (86399 if indexed else 0) < cutoff:
             continue
         targets = []
         for domain, name, tier, pattern in people:
@@ -88,10 +104,14 @@ def candidates(conn, config, hours, limit=12):
                 rf"\b{re.escape(name.split()[-1])}\b", title, re.I)))
             if scoped or named:
                 targets.append(dict(committee=domain, watch=name, tier=tier, named=named))
-        domestic = config.get("cadres") and CADRE.search(title) and PERSONNEL.search(title)
+        domestic = config.get("cadres") and (
+            indexed or (CADRE.search(title) and PERSONNEL.search(title))
+        )
         if not targets and not domestic:
             continue
         actions = [key for key, pattern in ACTIONS.items() if re.search(pattern, title, re.I)]
+        if indexed:
+            actions = ["人事"]
         named = any(t["named"] for t in targets)
         official = any(publisher == "politics/" + t["committee"] for t in targets)
         if not actions and not (official and named) and not domestic:
@@ -101,6 +121,10 @@ def candidates(conn, config, hours, limit=12):
             score += 2
         hit = dict(row, targets=targets, signals=actions)
         hit.pop("published_ts")
+        metadata = hit.pop("metadata_json")
+        if indexed:
+            hit["ccporg"] = json.loads(metadata)["ccporg"]
+            hit["signals"] = [hit["ccporg"]["type"], "待核原文"]
         hits.append((score, hit))
     hits.sort(key=lambda pair: -pair[0])
     unique = {}

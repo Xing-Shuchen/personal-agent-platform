@@ -218,3 +218,61 @@ def test_political_leads_distinguish_actor_from_committee(tmp_path):
     assert "跨党派" in results[0]["signals"]
     assert not next(r for r in results if r["title"].startswith("Hearing"))["targets"][0]["named"]
     assert feeds.politics.candidates(conn, cfg, 0) == []
+
+
+def test_ccporg_schedule_and_local_opt_out():
+    watch = feeds.politics.watch_sources
+    index = feeds.ccporg.URL
+    assert [h for h in range(24) if any(s["url"] == index for s in watch({"cadres": True}, h))] == [6, 12, 18]
+    assert not any(s["url"] == index for s in watch({"cadres": True, "ccporg": False}, 6))
+    assert not list(watch({}, 6))
+    urls = [s["url"] for h in range(4) for s in watch({"cadres": True}, h)]
+    for domain in ("district.ce.cn", "renshi.people.com.cn", "ccdi.gov.cn", "spp.gov.cn"):
+        assert sum(domain in url for url in urls) == 1
+
+
+def test_ccporg_discovery_and_replay(tmp_path):
+    from datetime import datetime, timedelta
+
+    index = feeds.ccporg
+    conn = fresh(tmp_path)
+    today = datetime.now(index.CHINA).date()
+    event = dict(id=1, date=str(today), type="任前公示", rank="副部", name="甲某",
+                 title="多人任前公示", prev="甲省某厅厅长", new="乙省副省长候选人",
+                 pending=True, url="https://example.test/notice")
+    rows = [event, dict(event, id=2, name="乙某"), dict(event, rank="正廳", name="丙某"),
+            dict(event, date=str(today - timedelta(days=7))), dict(event, date="invalid"),
+            dict(event, url="javascript:bad"), dict(event, date=str(today + timedelta(days=1)))]
+    data = dict(schema="diorama-events-v1", events=rows)
+
+    def ingest():
+        return feeds.ingest_feed(conn, feed_name=index.PUBLISHER, feed_url=index.URL,
+                                 fetch=lambda _: json.dumps(data))
+
+    assert ingest()["added"] == 2
+    event["sources"] = [{"url": event["url"]}, {"url": "https://example.test/extra"}]
+    assert ingest()["added"] == 0
+    hits = feeds.politics.candidates(conn, {"cadres": True}, 48)
+    assert len(hits) == 2
+    lead = next(h for h in hits if h["ccporg"]["id"] == 1)
+    assert lead["signals"] == ["任前公示", "待核原文"]
+    assert lead["ccporg"]["links"] == [event["url"], "https://example.test/extra"]
+    assert lead["ccporg"]["pending"] is True
+    assert lead["canonical_url"] == event["url"]
+    parsed = index.events(json.dumps(data))
+    assert len(index.lookup(parsed, "甲省", "任前公示")) == 4
+    assert not index.lookup(parsed, "乙省", "任职")
+    assert len(index.lookup(parsed, "丙某")) == 1
+    data["schema"] = "unknown"
+    assert "schema" in ingest()["error"]
+
+
+def test_ccporg_flows_join_by_event_only():
+    index = feeds.ccporg
+    rows = [dict(name="同名", id=i, type="任职") for i in range(3)]
+    flows = {"0": dict(f="跨塊", src={"province": "甲省"}, dst={"province": "乙省"}),
+             "1": dict(f="dup")}
+    joined = index.with_flows(rows, json.dumps(dict(flows=flows)))
+    assert [r["id"] for r in joined] == [0, 2]
+    assert index.lookup(joined, "乙省") == [joined[0]]
+    assert "flow" not in joined[1]
