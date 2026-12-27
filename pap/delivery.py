@@ -53,7 +53,7 @@ def merge_deliveries(previous: dict[str, str], updates: dict[str, str]) -> dict[
     merged = previous.copy()
     for branch, status in updates.items():
         old = merged.get(branch, "")
-        if old in {"sent", "deferred-sent", "deferred-expired"}:
+        if old in {"sent", "notified", "deferred-sent", "deferred-expired"}:
             continue
         if old.startswith("deferred-") and not status.startswith("deferred-"):
             continue
@@ -181,7 +181,7 @@ class DeliveryQueue:
 
     def enqueue(self, *, run_id: str, job_key: str, branch: str, response: str,
                 deliver_at: datetime, now: datetime, target: str | None, channel: str | None,
-                account: str | None, immediate: bool = False) -> tuple[Record, bool]:
+                account: str | None, immediate: bool = False, previous_reminder: str | None = None) -> tuple[Record, bool]:
         """Return the record and whether this caller owns a new immediate send."""
         mid = message_id(run_id, job_key, branch)
         if not all((run_id, job_key, branch, response, deliver_at.tzinfo, now.tzinfo)):
@@ -191,6 +191,12 @@ class DeliveryQueue:
             if mid in data["receipts"]:
                 return data["receipts"][mid], False
             if branch == "notify":
+                # An ack may have reached the outbox just before a crash or
+                # before the first worker was able to update scheduler state.
+                receipt = data["receipts"].get(previous_reminder)
+                if (receipt and receipt["job_key"] == job_key and receipt["branch"] == branch
+                        and receipt["status"] == "sent"):
+                    return receipt, False
                 # Another slot can encounter the same readiness problem before
                 # the original transport finishes or an operator reconciles it.
                 for earlier in data["entries"]:

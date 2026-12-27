@@ -489,3 +489,49 @@ def test_manual_and_scheduled_jobs_share_prerequisites_and_identity(tmp_path, mo
     assert calls == ([KEY, KEY] if available else [])
     assert cli.main(["invoke", "sample", "demo", "--root", str(tmp_path)]) == 0
     assert calls[-1] == ""
+
+
+@pytest.mark.parametrize("overlap", ["same", "changed", "recovered"])
+def test_reminder_ack_follows_only_the_same_outstanding_condition(tmp_path, monkeypatch, overlap):
+    platform(tmp_path, notify={"target": "target", "account": "account", "channel": "local"})
+    def missing(rid, reason="missing"):
+        return done(rid, status="not_ready", text="NOT_READY", error=reason)
+    newer = {"same": missing("second"), "changed": missing("second", "other"),
+             "recovered": done("second")}[overlap]
+    replies = iter([missing("first"), newer, missing("third")])
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: next(replies))
+    sent, other = [], []
+    def send(command, **kwargs):
+        sent.append(command[-1])
+        if len(sent) == 1:
+            other.extend(scheduler.tick(tmp_path, now=NOW + timedelta(minutes=1), sender=send))
+        return subprocess.CompletedProcess(command, 0, "", "")
+    first = scheduler.tick(tmp_path, now=NOW, sender=send)
+    assert first[0].delivery == "notified" and len(other) == 1
+    entry = state(tmp_path)["jobs"][KEY]
+    assert entry["last_run_id"] == "second"
+    assert "pending_notify_id" not in entry
+    if overlap == "same":
+        assert other[0].delivery == "notify-unknown"
+        assert entry["last_delivery"] == "notified"
+    assert not scheduler.tick(tmp_path, now=NOW + timedelta(minutes=2), sender=send).failed
+    assert len(sent) == {"same": 1, "changed": 3, "recovered": 2}[overlap]
+    assert not scheduler.list_deliveries(tmp_path)
+
+
+def test_reminder_reuses_outbox_receipt_after_lost_scheduler_update(tmp_path, monkeypatch):
+    platform(tmp_path, notify={"target": "target", "account": "account", "channel": "local"})
+    replies = iter([done(rid, status="not_ready", text="NOT_READY", error="reason")
+                    for rid in ("first", "second")])
+    monkeypatch.setattr(scheduler, "invoke", lambda **_: next(replies))
+    sent = []
+    def send(command, **kwargs):
+        sent.append(command[-1])
+        return subprocess.CompletedProcess(command, 0, "", "")
+    with monkeypatch.context() as patch:
+        patch.setattr(scheduler, "_record_delivery", lambda path, result: result)
+        scheduler.tick(tmp_path, now=NOW, sender=send)
+    assert state(tmp_path)["jobs"][KEY]["pending_notify_id"]
+    again = scheduler.tick(tmp_path, now=NOW + timedelta(minutes=1), sender=send)
+    assert again[0].delivery == "notified" and len(sent) == 1
+    assert state(tmp_path)["jobs"][KEY]["notify_signature"]

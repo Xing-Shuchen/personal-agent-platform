@@ -203,7 +203,7 @@ def _reserve_slot(due: DueJob, entry: dict[str, Any], now: datetime) -> None:
         "attempts": int(entry.get("attempts", 0)) + 1,
     })
     for key in ("last_failure_kind", "last_failure_class", "last_retryable", "last_delivery",
-                "last_finished_at", "last_deliveries", "pending_notify_id", "pending_notify_signature"):
+                "last_finished_at", "last_deliveries"):
         entry.pop(key, None)
 
 
@@ -244,6 +244,9 @@ def _settle_slot(path: Path, due: DueJob, fields: dict[str, Any]) -> bool:
             fields["last_delivery"] = delivery_summary(fields["last_deliveries"])
         entry.update(fields)
         if entry is state["jobs"][due.key]:
+            if entry["last_status"] != "not_ready":
+                entry.pop("pending_notify_id", None)
+                entry.pop("pending_notify_signature", None)
             if entry["last_status"] == "success":
                 entry.pop("notify_signature", None)
         elif _retry_at(entry) is None:
@@ -311,7 +314,9 @@ def due_jobs(
                         pending[entry["last_slot"]] = entry
                     latest = DueJob(spec=spec, job=job, slot=slot, jitter_minutes=jitter_minutes)
                     found.append(latest)
-                    entry = {k: v for k, v in entry.items() if k == "notify_signature"}
+                    entry = {k: v for k, v in entry.items() if k in (
+                        "notify_signature", "pending_notify_id", "pending_notify_signature",
+                    )}
                     if reserve:
                         _observe("pap.schedule.due", job={
                             "id": key, "definition_version": "sha256:" + hashlib.sha256(spec.source_path.read_bytes()).hexdigest()
@@ -627,7 +632,7 @@ def _record_delivery(path: Path, result: DeliveryResult) -> DeliveryResult:
             entry = state["jobs"].get(result.job_key, {})
             reminder = result.branch == "notify" and entry.get("pending_notify_id") == result.message_id
             if entry.get("last_run_id") == result.run_id or reminder:
-                if reminder and result.status == "deferred-sent":
+                if reminder and result.status in ("deferred-sent", "notified"):
                     entry["notify_signature"] = entry.pop("pending_notify_signature")
                     entry.pop("pending_notify_id", None)
                 branches = merge_deliveries(
@@ -779,28 +784,32 @@ def _notify(
 ) -> DeliveryResult:
     reason = result.error.strip() or "未说明原因"
     signature = hashlib.sha256(f"{due.key}\n{reason}".encode("utf-8")).hexdigest()
+    queue = DeliveryQueue(path)
+    reminder = f"【PAP 提醒】任务 {due.key} 未就绪：{reason}"
+    # Publish the claim under the state lock, but never hold it over transport.
     with _locked_state(state_path) as state:
         entry = _owned_slot(state, due)
         if entry is None:
             return DeliveryResult("notify-failed", run_id=result.run_id, job_key=due.key, branch="notify")
+        if entry is not state["jobs"][due.key]:
+            return DeliveryResult("superseded", run_id=result.run_id, job_key=due.key, branch="notify")
         if entry.get("notify_signature") == signature:
             return DeliveryResult("notified", run_id=result.run_id, job_key=due.key, branch="notify")
-    reminder = f"【PAP 提醒】任务 {due.key} 未就绪：{reason}"
-    attempt = _submit_branch(
-        path, run_id=result.run_id, job_key=due.key, branch="notify", response=reminder,
-        now=now, sender=sender, **due.job.notify,
-    )
-    with _locked_state(state_path) as state:
-        entry = _owned_slot(state, due)
-        if entry is not None:
-            if attempt.status == "sent":
-                entry["notify_signature"] = signature
-            else:
-                entry.update(pending_notify_id=attempt.message_id, pending_notify_signature=signature)
+        entry.pop("notify_signature", None)
+        previous = entry.get("pending_notify_id") if entry.get("pending_notify_signature") == signature else None
+        try:
+            item, claimed = queue.enqueue(
+                run_id=result.run_id, job_key=due.key, branch="notify", response=reminder,
+                deliver_at=now, now=now, immediate=True, previous_reminder=previous, **due.job.notify,
+            )
+        except Exception as exc:
+            return _queue_error(exc, dict(run_id=result.run_id, job_key=due.key, branch="notify",
+                                          attempts=0, message_id=delivery_id(result.run_id, due.key, "notify")))
+        entry.update(pending_notify_id=item["message_id"], pending_notify_signature=signature)
+    attempt = (_send_claimed(queue, item, now, sender, immediate=True) if claimed
+               else DeliveryResult.from_entry(item, item["status"]))
     if attempt.status == "sent":
-        return replace(attempt, status="notified")
-    if attempt.status == "queue-error":
-        return attempt
+        return _record_delivery(state_path, replace(attempt, status="notified"))
     status = "notify-unknown" if attempt.status in ("unknown", "sending") else "notify-failed"
     return replace(attempt, status=status)
 
