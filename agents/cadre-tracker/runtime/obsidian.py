@@ -5,14 +5,18 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import tempfile
+from itertools import count
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 try:
-    from .db import FALLEN_STATUSES, _resolve_person_row, query_shockwave
+    from .db import CadreError, FALLEN_STATUSES, _resolve_person_row, query_shockwave
 except ImportError:
-    from db import FALLEN_STATUSES, _resolve_person_row, query_shockwave  # type: ignore[no-redef]
+    from db import CadreError, FALLEN_STATUSES, _resolve_person_row, query_shockwave  # type: ignore[no-redef]
 
 ANCHOR_START = "<!-- PAP:CADRE_GRAPH:START -->"
 ANCHOR_END = "<!-- PAP:CADRE_GRAPH:END -->"
@@ -128,15 +132,98 @@ def render_person_graph_block(
     return "\n".join(lines)
 
 
-def _replace_anchor_block(existing_text: str, new_block: str) -> str:
-    pattern = re.compile(
-        re.escape(ANCHOR_START) + r".*?" + re.escape(ANCHOR_END),
-        flags=re.DOTALL,
-    )
-    if pattern.search(existing_text):
-        return pattern.sub(new_block, existing_text, count=1)
-    sep = "\n\n" if existing_text.endswith("\n") else "\n\n"
-    return existing_text + sep + new_block + "\n"
+_HEADER = re.compile(r"\A---\r?\n(.*?)^---\r?\n", re.MULTILINE | re.DOTALL)
+
+
+def _owned_note(path: Path, pid: str) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        text = path.read_bytes().decode("utf-8")
+        header = _HEADER.match(text)
+        if not header or text.count(ANCHOR_START) != 1 or text.count(ANCHOR_END) != 1:
+            return None
+        fields = yaml.load(header[1], Loader=yaml.BaseLoader)
+        if not isinstance(fields, dict) or fields.get("person_id") != pid:
+            return None
+        if len(re.findall(r"^person_id:", header[1], re.MULTILINE)) != 1:
+            return None
+        graph = text[header.end():].partition(ANCHOR_START)[2].partition(ANCHOR_END)
+        if graph[1] and f"- **人物 ID**：`{pid}`" in graph[0].splitlines():
+            return text
+    except (UnicodeDecodeError, yaml.YAMLError):
+        pass
+    return None
+
+
+def _note_target(conn: sqlite3.Connection, directory: Path, person: Any) -> tuple[Path, str | None]:
+    """Reuse a provably owned legacy file, otherwise disambiguate with the stable ID."""
+    pid, name = person["person_id"], person["name"]
+    stem = _safe_filename(name)
+    legacy = directory / f"{stem}.md"
+    old = _owned_note(legacy, pid)
+    if old is not None:
+        return legacy, old
+    qualified = f"{stem}--{_safe_filename(pid)}"
+    for n in count(1):
+        target = directory / (f"{qualified}.md" if n == 1 else f"{qualified}-{n}.md")
+        if not os.path.lexists(target):
+            if n == 1 and not os.path.lexists(legacy):
+                total = conn.execute("SELECT count(*) FROM persons WHERE name = ?", (name,)).fetchone()[0]
+                if total == 1:
+                    return legacy, None
+            return target, None
+        old = _owned_note(target, pid)
+        if old is not None:
+            return target, old
+
+
+def _write_note(path: Path, old: str | None, text: str) -> None:
+    fd, name = tempfile.mkstemp(prefix=".cadre-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+        if old is None:
+            os.link(name, path)
+        else:
+            if path.is_symlink() or path.read_bytes() != old.encode("utf-8"):
+                raise CadreError(f"Note changed during projection: {path.name}")
+            os.chmod(name, path.stat().st_mode & 0o777)
+            os.replace(name, path)
+    except FileExistsError as exc:
+        raise CadreError(f"Note created during projection: {path.name}") from exc
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _render_note(old: str | None, person: sqlite3.Row, block: str) -> str:
+    fields = {k: person[k] for k in ("person_id", "name", "status", "current_rank")}
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if old is None:
+        fields.update(updated_at=now, tags=["cadre-graph", "person"])
+        header = yaml.safe_dump(fields, allow_unicode=True, sort_keys=False)
+        footer = "\n\n## 个人研判笔记\n\n<!-- 此区域由用户维护，系统刷新时永不覆盖 -->\n"
+        return f"---\n{header}---\n{block}{footer}"
+
+    # Only touch generated keys and the single graph. Preserve handwritten bytes,
+    # including custom metadata, comments and the original line endings.
+    header = _HEADER.match(old)
+    assert header is not None
+    newline = "\r\n" if old.startswith("---\r\n") else "\n"
+    prefix = old[:header.end()]
+    before, _, rest = old[header.end():].partition(ANCHOR_START)
+    after = rest.partition(ANCHOR_END)[2]
+    body = before + block.replace("\n", newline) + after
+
+    def update(key: str, value: str, text: str) -> str:
+        line = yaml.safe_dump({key: value}, allow_unicode=True, width=10_000).rstrip()
+        return re.sub(rf"^{key}:[^\r\n]*", lambda _: line, text, count=1, flags=re.MULTILINE)
+
+    for key in ("name", "status", "current_rank"):
+        prefix = update(key, fields[key], prefix)
+    if prefix + body == old:
+        return old
+    return update("updated_at", now, prefix) + body
 
 
 def project_person_note(
@@ -146,7 +233,7 @@ def project_person_note(
     vault_dir: Path | str | None = None,
     top_k: int = 15,
 ) -> dict[str, Any]:
-    """Write or idempotently update ${VAULT}/Cadre-Graph/People/<姓名>.md preserving manual notes."""
+    """Project one ID to its own file in Cadre-Graph/People, preserving manual notes."""
     vault = resolve_vault_dir(vault_dir)
     if vault is None:
         return {"skipped": True, "reason": "OBSIDIAN_VAULT / PAP_VAULT not configured"}
@@ -157,42 +244,13 @@ def project_person_note(
 
     people_dir = vault / "Cadre-Graph" / "People"
     people_dir.mkdir(parents=True, exist_ok=True)
-    target_path = people_dir / f"{_safe_filename(prow['name'])}.md"
-
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if target_path.is_file():
-        old_text = target_path.read_text(encoding="utf-8")
-        new_text = _replace_anchor_block(old_text, block)
-        changed = new_text != old_text
-        if changed:
-            target_path.write_text(new_text, encoding="utf-8")
-        return {
-            "skipped": False,
-            "path": str(target_path),
-            "person_id": prow["person_id"],
-            "updated": changed,
-        }
-
-    frontmatter = "\n".join(
-        [
-            "---",
-            f"person_id: {prow['person_id']}",
-            f"name: {prow['name']}",
-            f"status: {prow['status']}",
-            f"current_rank: {prow['current_rank']}",
-            f"updated_at: {now_str}",
-            "tags: [cadre-graph, person]",
-            "---",
-            "",
-        ]
-    )
-    footer = "\n\n## 个人研判笔记\n\n<!-- 此区域由用户维护，系统刷新时永不覆盖 -->\n"
-    target_path.write_text(frontmatter + block + footer, encoding="utf-8")
+    target_path, old = _note_target(conn, people_dir, prow)
+    new = _render_note(old, prow, block)
+    if new != old:
+        _write_note(target_path, old, new)
     return {
-        "skipped": False,
-        "path": str(target_path),
-        "person_id": prow["person_id"],
-        "updated": True,
+        "skipped": False, "path": str(target_path),
+        "person_id": prow["person_id"], "updated": new != old,
     }
 
 
@@ -218,6 +276,11 @@ def write_shockwave_brief(
     briefs_dir.mkdir(parents=True, exist_ok=True)
     target_path = briefs_dir / f"{day}-{_safe_filename(event_title)}.md"
 
+    def link(row: Any, *, table: bool = False) -> str:
+        path, _ = _note_target(conn, vault / "Cadre-Graph" / "People", row)
+        sep = "\\|" if table else "|"
+        return f"[[Cadre-Graph/People/{path.stem}{sep}{row['name']}]]"
+
     lines = [
         "---",
         f"date: {day}",
@@ -229,7 +292,7 @@ def write_shockwave_brief(
         "",
         f"# 【政经人事异动与关联快报】{event_title}",
         "",
-        f"- **涉事官员**：[[{prow['name']}]]（`{prow['status']}`，{prow['current_rank']}）",
+        f"- **涉事官员**：{link(prow)}（`{prow['status']}`，{prow['current_rank']}）",
         "",
         "## 一、历史已爆雷关联人（反向溯源）",
         "",
@@ -240,7 +303,7 @@ def write_shockwave_brief(
         for item in sw["already_fallen_associates"]:
             edu = "、".join(item["edu_relations"]) or "-"
             lines.append(
-                f"| [[{item['name']}]] | `{item['status']}` | {item['closeness_index']} | {item['total_unique_overlap_months']} | {edu} |"
+                f"| {link(item, table=True)} | `{item['status']}` | {item['closeness_index']} | {item['total_unique_overlap_months']} | {edu} |"
             )
     else:
         lines.append("暂无库内已落马高关联人员。")
@@ -254,7 +317,7 @@ def write_shockwave_brief(
         for item in sw["active_watch_list"]:
             edu = "、".join(item["edu_relations"]) or "-"
             lines.append(
-                f"| [[{item['name']}]] | {item['current_rank']} | {item['closeness_index']} | {item['total_unique_overlap_months']} | {edu} |"
+                f"| {link(item, table=True)} | {item['current_rank']} | {item['closeness_index']} | {item['total_unique_overlap_months']} | {edu} |"
             )
     else:
         lines.append("暂无库内现役高关联人员。")

@@ -1039,3 +1039,82 @@ def test_conflicting_identity_cannot_fall_back_to_same_name(cadre_conn, identity
             "JOIN persons ON person_id=related_person_id WHERE claim_id=?", (created["claim_id"],)
         ).fetchone()
         assert tuple(row) == (pid, created["person_id"], "1981-01")
+
+
+def test_person_projection_keeps_legacy_owner_and_disambiguates_links(cadre_conn, tmp_path, capsys):
+    conn, db_path = cadre_conn
+    def project(pid):
+        return obsidian_mod.project_person_note(conn, pid, vault_dir=tmp_path)
+
+    conn.execute("INSERT INTO persons(person_id, name, birth_ym) VALUES ('first', '同名', '1970-01')")
+    first = Path(project("first")["path"])
+    assert first.name == "同名.md"
+    manual = first.read_text().replace("---\n", "---\ncustom: ['保留']  # 备注\n", 1) + "\n手写区\\1\n"
+    first.write_text(manual)
+    conn.execute("INSERT INTO persons(person_id, name, birth_ym) VALUES ('second', '同名', '1980-01')")
+    conn.commit()
+    second = Path(project("second")["path"])
+    assert first != second and "second" in second.stem
+    assert first.read_text() == manual and "手写区" not in second.read_text()
+    assert not project("second")["updated"]
+    conn.execute("UPDATE persons SET status='retired', current_rank='其他' WHERE person_id='first'")
+    assert Path(project("first")["path"]) == first
+    data = first.read_text()
+    assert data.endswith("手写区\\1\n") and "custom: ['保留']  # 备注" in data
+    assert "status: retired" in data.split("---")[1] and "current_rank: 其他" in data.split("---")[1]
+    assert not project("first")["updated"]
+    brief = obsidian_mod.write_shockwave_brief(conn, "second", "变动", vault_dir=tmp_path)
+    assert second.stem in Path(brief["path"]).read_text()
+    conn.commit()
+    with pytest.raises(db_mod.CadreError, match="first.*second"):
+        project("同名")
+    assert cli_mod.main(["--db", str(db_path), "shockwave", "--person", "同名"]) == 1
+    assert [c["person_id"] for c in json.loads(capsys.readouterr().out)["candidates"]] == ["first", "second"]
+    context = lookup_mod.lookup_cadre_context(["同名"], db_path=db_path)
+    assert not context["entities"]
+    assert [c["person_id"] for c in context["ambiguous"]["同名"]] == ["first", "second"]
+
+
+@pytest.mark.parametrize("kind", ["plain", "wrong_id", "broken_anchor", "symlink", "invalid_yaml"])
+def test_person_projection_leaves_unowned_notes_intact(cadre_conn, tmp_path, kind):
+    conn, _ = cadre_conn
+    conn.execute("INSERT INTO persons(person_id, name) VALUES ('p_1', '某人')")
+    def project():
+        return Path(obsidian_mod.project_person_note(conn, "p_1", vault_dir=tmp_path)["path"])
+
+    old = project()
+    text = old.read_text() + "\n手写内容"
+    if kind == "plain":
+        text = "手写内容"
+    elif kind == "wrong_id":
+        text = text.replace("person_id: p_1", "person_id: p_9")
+    elif kind == "broken_anchor":
+        text += obsidian_mod.ANCHOR_START
+    elif kind == "symlink":
+        old.unlink()
+        old.symlink_to(tmp_path / "manual.md")
+    else:
+        text = text.replace("person_id:", "person_id: [")
+    old.write_text(text)
+    new = project()
+    assert old != new and old.read_text() == text and "手写内容" not in new.read_text()
+    assert project() == new
+
+
+def test_removed_roster_name_with_multiple_candidates_requires_review(cadre_conn):
+    conn, _ = cadre_conn
+    org = resolver_mod.resolve_or_create_org(conn, "甲单位")
+    conn.executemany("INSERT INTO persons(person_id, name) VALUES (?, '林某甲')", [("a",), ("b",)])
+    conn.execute(
+        "INSERT INTO gov_roster_targets(target_id, org_id, page_url, css_selector, enabled) "
+        "VALUES ('roster', ?, 'https://example.org/people', 'li.person', 1)", (org,),
+    )
+    first = "<li class='person'>林某甲 副省长</li>"
+    stable = "<li class='person'>王某乙 省长</li>"
+    pages = iter([first + stable, stable])
+    sentinel = collectors_mod.GovDomSentinel(fetcher=lambda _: next(pages))
+    sentinel.poll(conn, captured_date="2025-06-01")
+    sentinel.poll(conn, captured_date="2025-06-02")
+    pending, = resolver_mod.list_review_queue(conn)
+    assert pending["subject_person_id"] is None
+    assert [r["person_id"] for r in pending["payload"]["candidates"]] == ["a", "b"]

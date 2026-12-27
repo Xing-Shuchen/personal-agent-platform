@@ -59,14 +59,19 @@ def lookup_cadre_context(
         with sqlite3.connect(uri, uri=True, timeout=3.0) as conn:
             conn.row_factory = sqlite3.Row
             entities: list[dict[str, Any]] = []
+            ambiguous = {}
             for name in clean_names:
-                prow = conn.execute(
+                rows = conn.execute(
                     """SELECT person_id, name, birth_ym, native_place, current_rank, status, status_updated_at
-                       FROM persons WHERE name = ? ORDER BY updated_at DESC LIMIT 1""",
+                       FROM persons WHERE name = ? ORDER BY birth_ym, person_id""",
                     (name,),
-                ).fetchone()
-                if prow is None:
+                ).fetchall()
+                if not rows:
                     continue
+                if len(rows) > 1:
+                    ambiguous[name] = [dict(row) for row in rows]
+                    continue
+                prow = rows[0]
                 pid = prow["person_id"]
                 tenures = conn.execute(
                     """SELECT o.canonical_name AS org, t.role_title, t.role_tier, t.start_ym, t.end_ym
@@ -120,7 +125,10 @@ def lookup_cadre_context(
                         "shockwave_context": shockwave_summary,
                     }
                 )
-            return {"db_available": True, "entities": entities}
+            result = {"db_available": True, "entities": entities}
+            if ambiguous:
+                result["ambiguous"] = ambiguous
+            return result
     except sqlite3.Error:
         return {"db_available": False, "entities": []}
 

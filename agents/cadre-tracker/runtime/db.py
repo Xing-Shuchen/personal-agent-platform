@@ -104,6 +104,13 @@ class CadreError(RuntimeError):
     """Raised on validation or database contract errors."""
 
 
+class AmbiguousPersonError(CadreError):
+    def __init__(self, name: str, rows: list[sqlite3.Row]) -> None:
+        self.candidates = [{k: r[k] for k in ("person_id", "birth_ym", "current_rank")} for r in rows]
+        choices = ", ".join(f"{r['person_id']} ({r['birth_ym'] or '?'})" for r in rows)
+        super().__init__(f"Ambiguous name {name!r}, specify person_id from {choices}")
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -539,10 +546,12 @@ def _resolve_person_row(conn: sqlite3.Connection, identifier: str) -> sqlite3.Ro
     if row is not None:
         return row
     rows = conn.execute(
-        "SELECT * FROM persons WHERE name = ? ORDER BY updated_at DESC", (identifier,)
+        "SELECT * FROM persons WHERE name = ? ORDER BY birth_ym, person_id", (identifier,)
     ).fetchall()
     if not rows:
         raise CadreError(f"Person not found: {identifier}")
+    if len(rows) > 1:
+        raise AmbiguousPersonError(identifier, rows)
     return rows[0]
 
 

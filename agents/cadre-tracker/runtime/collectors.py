@@ -499,10 +499,11 @@ class GovDomSentinel:
             added = [name for name in curr_names if name not in prev_names]
 
             for name in removed:
-                person = conn.execute(
-                    "SELECT person_id, birth_ym, current_rank, status FROM persons WHERE name = ? LIMIT 1",
-                    (name,),
-                ).fetchone()
+                candidates = conn.execute(
+                    "SELECT person_id, birth_ym, current_rank, status FROM persons "
+                    "WHERE name = ? ORDER BY birth_ym, person_id", (name,),
+                ).fetchall()
+                person = candidates[0] if len(candidates) == 1 else None
                 age = _age_in_years(person["birth_ym"], ref_dt) if person else None
                 retire_age = _retirement_threshold(person["current_rank"] if person else None)
                 cutoff_date = (ref_dt - timedelta(days=14)).strftime("%Y-%m-%d")
@@ -528,6 +529,8 @@ class GovDomSentinel:
                     "has_recent_transfer": has_recent_transfer,
                     "is_anomaly": is_anomaly,
                 }
+                if len(candidates) > 1:
+                    diff_payload["candidates"] = [dict(r) for r in candidates]
                 title = f"[{target['org_name']}] 领导列表移除 '{name}'"
                 sid, is_new = _record_raw_source(
                     conn,
@@ -545,7 +548,7 @@ class GovDomSentinel:
                         """INSERT OR IGNORE INTO claims_and_clues
                            (claim_id, source_id, claim_type, event_date, subject_person_id, subject_raw_name,
                             certainty, payload_json, evidence_quote, confidence, review_status)
-                           VALUES (?, ?, 'dom_removal_anomaly', ?, ?, ?, 'FACT', ?, ?, 0.95, 'auto_merged')""",
+                           VALUES (?, ?, 'dom_removal_anomaly', ?, ?, ?, 'FACT', ?, ?, 0.95, ?)""",
                         (
                             cid,
                             sid,
@@ -554,6 +557,7 @@ class GovDomSentinel:
                             name,
                             json.dumps(diff_payload, ensure_ascii=False),
                             title,
+                            "needs_review" if len(candidates) > 1 else "auto_merged",
                         ),
                     )
                 if is_new:

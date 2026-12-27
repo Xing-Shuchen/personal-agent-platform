@@ -11,6 +11,7 @@ from typing import Any
 
 try:
     from .db import (
+        AmbiguousPersonError,
         CadreError,
         connect,
         migrate,
@@ -25,6 +26,7 @@ try:
     from .resolver import decide_review, ingest_bundle, list_review_queue
 except ImportError:
     from db import (  # type: ignore[no-redef]
+        AmbiguousPersonError,
         CadreError,
         connect,
         migrate,
@@ -220,7 +222,10 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(res, pretty=pretty)
         return 0
     except CadreError as exc:
-        _print_json({"error": str(exc)}, pretty=pretty)
+        error = {"error": str(exc)}
+        if isinstance(exc, AmbiguousPersonError):
+            error["candidates"] = exc.candidates
+        _print_json(error, pretty=pretty)
         return 1
     finally:
         conn.close()
