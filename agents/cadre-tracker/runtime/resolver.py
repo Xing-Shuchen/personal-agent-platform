@@ -191,28 +191,34 @@ def resolve_person(
     incoming_org_name: str | None = None,
     incoming_action: str | None = None,
     allow_create: bool = True,
+    bundle_ids: set[str] | None = None,
 ) -> ResolutionResult:
     """4-stage entity disambiguation scorer (Section 7.1)."""
     clean_name = name.strip()
     if not clean_name:
         raise CadreError("Person name cannot be empty")
 
-    # Stage 1a: exact wikidata_qid match
+    def conflicts(row: sqlite3.Row) -> bool:
+        return any(value and row[key] and value != row[key] for key, value in (
+            ("birth_ym", birth_ym), ("gender", gender), ("wikidata_qid", wikidata_qid),
+        ))
+
+    def describe(row: sqlite3.Row) -> dict[str, Any]:
+        return {key: row[key] for key in ("person_id", "name", "birth_ym", "gender", "wikidata_qid")}
+
+    def exact(row: sqlite3.Row, reason: str) -> ResolutionResult:
+        return ResolutionResult("auto_merged", row["person_id"], 1.0,
+                                [dict(describe(row), score=1.0, reason=reason)], reason)
+
     if wikidata_qid:
-        qrow = conn.execute(
-            "SELECT person_id, name FROM persons WHERE wikidata_qid = ?", (wikidata_qid,)
-        ).fetchone()
+        qrow = conn.execute("SELECT * FROM persons WHERE wikidata_qid = ?", (wikidata_qid,)).fetchone()
         if qrow is not None:
-            return ResolutionResult(
-                decision="auto_merged",
-                person_id=qrow["person_id"],
-                score=1.0,
-                candidates=[{"person_id": qrow["person_id"], "score": 1.0, "reason": "wikidata_qid_exact"}],
-                reason="wikidata_qid_exact",
-            )
+            if conflicts(qrow):
+                return ResolutionResult("needs_review", None, 0.0, [describe(qrow)], "conflicting_identity")
+            return exact(qrow, "wikidata_qid_exact")
 
     same_name_rows = conn.execute(
-        "SELECT * FROM persons WHERE name = ?", (clean_name,)
+        "SELECT * FROM persons WHERE name = ? ORDER BY person_id", (clean_name,)
     ).fetchall()
 
     if not same_name_rows:
@@ -237,25 +243,34 @@ def resolve_person(
     incoming_prov = _infer_province_from_org(incoming_org_name) if incoming_org_name else None
     incoming_sector = _sector_of(incoming_org_name)
 
-    for cand in same_name_rows:
+    eligible = [r for r in same_name_rows if not conflicts(r)]
+    if not eligible:
+        # Only an explicit person record can introduce a new homonym over a veto.
+        new_identity = birth_ym and all(r["birth_ym"] != birth_ym for r in same_name_rows)
+        decision = "create_new" if allow_create and bundle_ids is None and new_identity else "needs_review"
+        return ResolutionResult(decision, None, 0.0, [describe(r) for r in same_name_rows],
+                                "all_existing_vetoed_by_hard_features")
+
+    exact_birth = [r for r in eligible if birth_ym and r["birth_ym"] == birth_ym]
+    if exact_birth:
+        row = exact_birth[0]
+        if len(exact_birth) == 1 and (not native_place or not row["native_place"] or native_place == row["native_place"]):
+            return exact(row, "birth_ym_exact")
+        return ResolutionResult("needs_review", None, 0.0, [describe(r) for r in exact_birth],
+                                "ambiguous_birth_match")
+
+    if bundle_ids is not None:
+        if len(eligible) > 1:
+            return ResolutionResult("needs_review", None, 0.0, [describe(r) for r in eligible],
+                                    "ambiguous_same_name_candidates")
+        row = eligible[0]
+        if (row["person_id"] in bundle_ids and not birth_ym and not wikidata_qid
+                and (not native_place or native_place == row["native_place"])
+                and (not gender or gender == row["gender"])):
+            return exact(row, "unique_bundle_person")
+
+    for cand in eligible:
         cid = cand["person_id"]
-        # Stage 2: hard conflict veto
-        if birth_ym and cand["birth_ym"] and birth_ym != cand["birth_ym"]:
-            continue
-        if gender and cand["gender"] and gender != cand["gender"]:
-            continue
-
-        # Stage 1b: hard feature exact match
-        if birth_ym and cand["birth_ym"] == birth_ym:
-            if not native_place or not cand["native_place"] or native_place == cand["native_place"]:
-                return ResolutionResult(
-                    decision="auto_merged",
-                    person_id=cid,
-                    score=1.0,
-                    candidates=[{"person_id": cid, "score": 1.0, "reason": "birth_ym_exact"}],
-                    reason="birth_ym_exact",
-                )
-
         # Stage 3: career continuity & rank step scoring
         last_tenure = conn.execute(
             """SELECT t.*, o.canonical_name, o.short_name, o.province_name
@@ -309,16 +324,6 @@ def resolve_person(
             }
         )
 
-    if not scored:
-        # All existing same-name candidates were hard-vetoed by birth_ym or gender -> genuinely different person
-        return ResolutionResult(
-            decision="create_new",
-            person_id=None,
-            score=0.0,
-            candidates=[],
-            reason="all_existing_vetoed_by_hard_features",
-        )
-
     scored.sort(key=lambda item: (-item["score"], item["person_id"]))
     top = scored[0]
     second_score = scored[1]["score"] if len(scored) > 1 else 0.0
@@ -335,7 +340,7 @@ def resolve_person(
         )
 
     # Ambiguous match (especially when multiple same-name candidates exist or 0.40 <= S < 0.85)
-    if len(scored) > 1 or 0.40 <= top["score"] < 0.85 or (not birth_ym and len(scored) >= 1):
+    if not allow_create or len(scored) > 1 or 0.40 <= top["score"] < 0.85 or (not birth_ym and len(scored) >= 1):
         return ResolutionResult(
             decision="needs_review",
             person_id=None,
@@ -425,7 +430,7 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
         "shockwave_trigger_person_ids": [],
     }
     touched_persons: set[str] = set()
-    bundle_person_map: dict[tuple[str, str | None], str] = {}
+    bundle_ids: set[str] = set()
 
     # Tier 4 rule: zero write access to persons / tenures / educations!
     if source_tier < 4:
@@ -571,8 +576,7 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
                 stats["persons_updated"] += 1
 
             touched_persons.add(pid)
-            bundle_person_map[(name, birth_ym)] = pid
-            bundle_person_map[(name, None)] = pid
+            bundle_ids.add(pid)
 
             # Educations nested under person
             for edu in p.get("educations", []) or []:
@@ -610,48 +614,49 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
             if role_tier not in VALID_ROLE_TIERS:
                 raise CadreError(f"Invalid role_tier: {role_tier!r}")
 
-            pid = bundle_person_map.get((pname, pbirth)) or bundle_person_map.get((pname, None))
-            if pid is None:
-                res = resolve_person(
-                    conn,
-                    name=pname,
-                    birth_ym=pbirth,
-                    native_place=t.get("person_native_place"),
-                    wikidata_qid=t.get("person_wikidata_qid"),
-                    incoming_rank=t.get("rank_at_time"),
-                    incoming_org_name=org_name,
-                    incoming_action=action,
+            res = resolve_person(
+                conn,
+                name=pname,
+                birth_ym=pbirth,
+                bundle_ids=bundle_ids,
+                gender=t.get("person_gender"),
+                native_place=t.get("person_native_place"),
+                wikidata_qid=t.get("person_wikidata_qid"),
+                incoming_rank=t.get("rank_at_time"),
+                incoming_org_name=org_name,
+                incoming_action=action,
+            )
+            if res.decision == "needs_review":
+                cid = make_claim_id(source_id, "disambiguation_conflict", pname, f"tenure:{pname}:{org_name}:{role_title}")
+                cur = conn.execute(
+                    """INSERT OR IGNORE INTO claims_and_clues
+                       (claim_id, source_id, claim_type, subject_raw_name, certainty, payload_json, evidence_quote, confidence, review_status)
+                       VALUES (?, ?, 'disambiguation_conflict', ?, 'INFERRED', ?, ?, ?, 'needs_review')""",
+                    (
+                        cid,
+                        source_id,
+                        pname,
+                        json.dumps({"entity_kind": "tenure", "incoming": t, "candidates": res.candidates}, ensure_ascii=False),
+                        t.get("raw_role_text") or f"{pname} {org_name} {role_title}",
+                        res.score,
+                    ),
                 )
-                if res.decision == "needs_review":
-                    cid = make_claim_id(source_id, "disambiguation_conflict", pname, f"tenure:{pname}:{org_name}:{role_title}")
-                    cur = conn.execute(
-                        """INSERT OR IGNORE INTO claims_and_clues
-                           (claim_id, source_id, claim_type, subject_raw_name, certainty, payload_json, evidence_quote, confidence, review_status)
-                           VALUES (?, ?, 'disambiguation_conflict', ?, 'INFERRED', ?, ?, ?, 'needs_review')""",
-                        (
-                            cid,
-                            source_id,
-                            pname,
-                            json.dumps({"entity_kind": "tenure", "incoming": t, "candidates": res.candidates}, ensure_ascii=False),
-                            t.get("raw_role_text") or f"{pname} {org_name} {role_title}",
-                            res.score,
-                        ),
-                    )
-                    if cur.rowcount:
-                        stats["claims_inserted"] += 1
-                        stats["needs_review_count"] += 1
-                    continue
-                if res.decision == "create_new":
-                    pid = make_person_id(pname, pbirth)
-                    conn.execute(
-                        """INSERT INTO persons (person_id, name, birth_ym, current_rank, credibility_lock)
-                           VALUES (?, ?, ?, ?, ?)""",
-                        (pid, pname, pbirth, t.get("rank_at_time") or "副省部级", source_tier),
-                    )
-                    stats["persons_inserted"] += 1
-                else:
-                    pid = str(res.person_id)
-
+                if cur.rowcount:
+                    stats["claims_inserted"] += 1
+                    stats["needs_review_count"] += 1
+                continue
+            if res.decision == "create_new":
+                pid = make_person_id(pname, pbirth, t.get("person_native_place") or t.get("person_wikidata_qid"))
+                conn.execute(
+                    """INSERT INTO persons (person_id, name, birth_ym, current_rank, credibility_lock,
+                                            gender, native_place, wikidata_qid)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (pid, pname, pbirth, t.get("rank_at_time") or "副省部级", source_tier,
+                     t.get("person_gender"), t.get("person_native_place"), t.get("person_wikidata_qid")),
+                )
+                stats["persons_inserted"] += 1
+            else:
+                pid = str(res.person_id)
             org_id = resolve_or_create_org(
                 conn,
                 org_name,
@@ -778,34 +783,28 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
         if source_tier == 4 and certainty not in ("SPECULATION", "RUMOR"):
             certainty = "SPECULATION"
 
-        subj_pid = bundle_person_map.get((subj_name, cl.get("subject_birth_ym"))) or bundle_person_map.get((subj_name, None))
-        review_status = "auto_merged"
         payload = dict(cl.get("payload") or {})
-
-        if subj_pid is None:
+        ids: dict[str, str | None] = {"subject": None, "related": None}
+        review_status = "auto_merged"
+        for role, raw_name in (("subject", subj_name), ("related", rel_name)):
+            if role == "related" and not raw_name:
+                continue
+            identity = {key: cl.get(f"{role}_{key}") for key in ("birth_ym", "gender", "native_place", "wikidata_qid")}
+            identity["birth_ym"] = _validate_ym(identity["birth_ym"], f"claims[].{role}_birth_ym")
             res = resolve_person(
-                conn,
-                name=subj_name,
-                birth_ym=cl.get("subject_birth_ym"),
-                incoming_rank=payload.get("rank_at_time"),
-                incoming_org_name=payload.get("org_name"),
-                allow_create=False,
+                conn, name=str(raw_name), **identity, bundle_ids=bundle_ids, allow_create=False,
+                incoming_rank=payload.get("rank_at_time") if role == "subject" else None,
+                incoming_org_name=payload.get("org_name") if role == "subject" else None,
             )
-            if res.decision == "auto_merged":
-                subj_pid = res.person_id
-            elif res.decision == "needs_review":
+            ids[role] = res.person_id
+            if res.decision != "auto_merged":
                 review_status = "needs_review"
-                payload["candidates"] = res.candidates
-                ctype = "disambiguation_conflict" if not payload.get("preserve_claim_type") else ctype
-
-        rel_pid = None
-        if rel_name:
-            rel_name_s = str(rel_name).strip()
-            rel_pid = bundle_person_map.get((rel_name_s, cl.get("related_birth_ym"))) or bundle_person_map.get((rel_name_s, None))
-            if rel_pid is None:
-                rres = resolve_person(conn, name=rel_name_s, birth_ym=cl.get("related_birth_ym"), allow_create=False)
-                if rres.decision == "auto_merged":
-                    rel_pid = rres.person_id
+                payload[f"{role}_identity"] = identity
+                payload["candidates" if role == "subject" else "related_candidates"] = res.candidates
+                if role == "subject" and not payload.get("preserve_claim_type"):
+                    payload["original_claim_type"] = ctype
+                    ctype = "disambiguation_conflict"
+        subj_pid, rel_pid = ids["subject"], ids["related"]
 
         cid = make_claim_id(source_id, ctype, subj_name, evidence_quote)
         vcodes = cl.get("violation_codes")
@@ -849,10 +848,16 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
     return stats
 
 
+def _review_role(row: sqlite3.Row) -> str:
+    if row["subject_person_id"] and row["related_raw_name"] and not row["related_person_id"]:
+        return "related"
+    return "subject"
+
+
 def list_review_queue(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         """SELECT c.claim_id, c.source_id, c.claim_type, c.event_date, c.subject_raw_name,
-                  c.related_raw_name, c.certainty, c.payload_json, c.evidence_quote,
+                  c.subject_person_id, c.related_person_id, c.related_raw_name, c.certainty, c.payload_json, c.evidence_quote,
                   c.confidence, c.created_at, s.source_name, s.credibility_tier
            FROM claims_and_clues c
            JOIN raw_sources s ON s.source_id = c.source_id
@@ -863,6 +868,7 @@ def list_review_queue(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         {
             **{k: r[k] for k in r.keys() if k != "payload_json"},
             "payload": json.loads(r["payload_json"]),
+            "review_role": _review_role(r),
         }
         for r in rows
     ]
@@ -880,6 +886,8 @@ def decide_review(
     ).fetchone()
     if row is None:
         raise CadreError(f"Review claim not found: {claim_id}")
+    if row["review_status"] != "needs_review":
+        raise CadreError(f"Claim is no longer pending review: {claim_id}")
     if action not in ("bind", "create", "reject"):
         raise CadreError(f"Invalid review action: {action!r}")
 
@@ -892,6 +900,7 @@ def decide_review(
         conn.commit()
         return {"claim_id": claim_id, "action": "reject", "review_status": "rejected"}
 
+    role = _review_role(row)
     if action == "bind":
         if not person_id:
             raise CadreError("--person-id is required for action 'bind'")
@@ -901,25 +910,33 @@ def decide_review(
         target_pid = person_id
     else:
         payload = json.loads(row["payload_json"])
-        incoming = payload.get("incoming") or {}
-        target_pid = make_person_id(row["subject_raw_name"], incoming.get("birth_ym"), claim_id[:8])
+        incoming = payload.get(f"{role}_identity") or payload.get("incoming") or {}
+        name = row[f"{role}_raw_name"]
+        birth = incoming.get("birth_ym") or incoming.get("person_birth_ym")
+        target_pid = make_person_id(name, birth, f"{claim_id}:{role}")
         conn.execute(
-            """INSERT INTO persons (person_id, name, birth_ym, current_rank, status)
-               VALUES (?, ?, ?, ?, 'active')""",
-            (target_pid, row["subject_raw_name"], incoming.get("birth_ym"), incoming.get("current_rank") or "其他"),
+            """INSERT INTO persons (person_id, name, birth_ym, current_rank, status, gender, wikidata_qid, native_place)
+               VALUES (?, ?, ?, ?, 'active', ?, ?, ?)""",
+            (target_pid, name, birth, incoming.get("current_rank") or "其他",
+             incoming.get("gender") or incoming.get("person_gender"),
+             incoming.get("wikidata_qid") or incoming.get("person_wikidata_qid"),
+             incoming.get("native_place") or incoming.get("person_native_place")),
         )
         refresh_fts_person(conn, target_pid)
 
+    still_pending = role == "subject" and row["related_raw_name"] and not row["related_person_id"]
+    status = "needs_review" if still_pending else "approved"
     conn.execute(
-        """UPDATE claims_and_clues
-           SET subject_person_id = ?, review_status = 'approved', reviewed_at = ?
-           WHERE claim_id = ?""",
-        (target_pid, now_iso, claim_id),
+        f"""UPDATE claims_and_clues
+            SET {role}_person_id = ?, review_status = ?, reviewed_at = ?
+            WHERE claim_id = ?""",
+        (target_pid, status, None if still_pending else now_iso, claim_id),
     )
     conn.commit()
     return {
         "claim_id": claim_id,
         "action": action,
         "person_id": target_pid,
-        "review_status": "approved",
+        "review_role": role,
+        "review_status": status,
     }

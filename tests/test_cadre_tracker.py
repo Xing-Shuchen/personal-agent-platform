@@ -965,3 +965,77 @@ def test_video_remote_adapter_does_not_fall_back(tmp_path, monkeypatch):
     monkeypatch.setattr(video.subprocess, "run", offline)
     with pytest.raises(ConnectionError):
         video.prepare(folder, vid, (380, 440))
+
+
+def _ingest_cadre(conn, sid, persons, *, tenures=(), claims=(), **source):
+    return resolver_mod.ingest_bundle(conn, {
+        "schema_version": "1.0", "source_id": sid,
+        "source": {"raw_content": sid, **source},
+        "persons": persons, "tenures": tenures, "claims": claims,
+    })
+
+
+def _tenure(**identity):
+    return dict(person_name="同名", org_canonical_name="甲单位", role_title="主任",
+                start_ym="2022-01", **identity)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_same_bundle_homonyms_require_unambiguous_references(cadre_conn, reverse):
+    conn, _ = cadre_conn
+    people = [{"name": "同名", "birth_ym": ym} for ym in ("1970-03", "1980-02")]
+    if reverse:
+        people.reverse()
+    claim = dict(claim_type="co_worker_mention", subject_raw_name="同名", related_raw_name="同名")
+    stats = _ingest_cadre(
+        conn, "homonyms", people, tenures=[_tenure(), _tenure(person_birth_ym="1970-03")],
+        claims=[dict(claim, evidence_quote="both unknown"),
+                dict(claim, subject_birth_ym="1980-02", related_birth_ym="1970-03",
+                     evidence_quote="known")],
+    )
+    assert stats["needs_review_count"] == 2
+    assert [r[0] for r in conn.execute("SELECT birth_ym FROM tenures JOIN persons USING(person_id)")] == ["1970-03"]
+    people_by_birth = dict(conn.execute("SELECT birth_ym, person_id FROM persons"))
+    assert tuple(conn.execute(
+        "SELECT subject_person_id, related_person_id FROM claims_and_clues WHERE evidence_quote='known'"
+    ).fetchone()) == (people_by_birth["1980-02"], people_by_birth["1970-03"])
+    pending = next(r for r in resolver_mod.list_review_queue(conn) if r["evidence_quote"] == "both unknown")
+    assert len(pending["payload"]["candidates"]) == len(pending["payload"]["related_candidates"]) == 2
+    cid = pending["claim_id"]
+    result = resolver_mod.decide_review(conn, cid, "bind", person_id=people_by_birth["1970-03"])
+    assert result["review_status"] == "needs_review"
+    assert next(r for r in resolver_mod.list_review_queue(conn) if r["claim_id"] == cid)["review_role"] == "related"
+    resolver_mod.decide_review(conn, cid, "bind", person_id=people_by_birth["1980-02"])
+    assert tuple(conn.execute(
+        "SELECT subject_person_id, related_person_id, review_status FROM claims_and_clues WHERE claim_id=?", (cid,)
+    ).fetchone()) == (people_by_birth["1970-03"], people_by_birth["1980-02"], "approved")
+
+
+@pytest.mark.parametrize("identity", [
+    {"birth_ym": "1981-01"}, {"birth_ym": "1981-01", "wikidata_qid": "Q42"},
+    {"gender": "女"}, {"wikidata_qid": "Q99"},
+])
+def test_conflicting_identity_cannot_fall_back_to_same_name(cadre_conn, identity):
+    conn, _ = cadre_conn
+    def fields(role):
+        return {f"{role}_{k}": v for k, v in identity.items()}
+
+    person = dict(name="同名", birth_ym="1970-01", gender="男", wikidata_qid="Q42")
+    claim = dict(claim_type="co_worker_mention", subject_raw_name="同名", related_raw_name="同名")
+    stats = _ingest_cadre(conn, "conflict", [person], tenures=[_tenure(**fields("person"))],
+                          claims=[dict(claim, evidence_quote=role, **fields(role))
+                                  for role in ("subject", "related")])
+    assert stats["needs_review_count"] == 3
+    assert stats["tenures_inserted"] == 0
+    pid = conn.execute("SELECT person_id FROM persons").fetchone()[0]
+    rows = {r["evidence_quote"]: r for r in resolver_mod.list_review_queue(conn)}
+    assert rows["subject"]["subject_person_id"] is None and rows["subject"]["related_person_id"] == pid
+    assert rows["related"]["related_person_id"] is None and rows["related"]["subject_person_id"] == pid
+    assert rows["related"]["review_role"] == "related"
+    if identity == {"birth_ym": "1981-01"}:
+        created = resolver_mod.decide_review(conn, rows["related"]["claim_id"], "create")
+        row = conn.execute(
+            "SELECT subject_person_id, related_person_id, birth_ym FROM claims_and_clues "
+            "JOIN persons ON person_id=related_person_id WHERE claim_id=?", (created["claim_id"],)
+        ).fetchone()
+        assert tuple(row) == (pid, created["person_id"], "1981-01")

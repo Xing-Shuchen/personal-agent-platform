@@ -47,6 +47,7 @@
 
 - `person_name` (string, 必填)
 - `person_birth_ym` (string | null): 辅助消歧
+- `person_gender` (string | null): 辅助消歧
 - `person_native_place` (string | null): 辅助消歧
 - `person_wikidata_qid` (string | null): 辅助消歧
 - `action` (string): `"UPSERT_SPAN"`（默认）或 `"CLOSE_SPAN"`（免职/调离闭合当前在任切片）
@@ -77,6 +78,7 @@
 - `subject_birth_ym` (string | null): 辅助消歧
 - `related_raw_name` (string | null)
 - `related_birth_ym` (string | null): 辅助消歧
+- 主体和关联人也可分别提供 `subject_` / `related_` 前缀的 `gender`、`native_place`、`wikidata_qid`。明确身份冲突或同名候选不唯一时进入复核，避免仅凭姓名关联。复核队列的 `review_role` 表示本次处理 `subject` 或 `related`，两端都有歧义时先处理主体，再处理关联人。
 - `certainty` (string, 必填): `FACT` | `INFERRED` | `SPECULATION` | `RUMOR`
 - `violation_codes` (array[string]): 双开通报违纪标准码
 - `payload` (object, 必填): 结构化上下文
