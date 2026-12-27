@@ -539,3 +539,57 @@ def test_review_rolls_back_insert_and_adopts_existing_record_on_retry(store):
     with pytest.raises(ValueError):
         lifecycle.promote_observation(layout, conn, oid)
     assert conn.execute("SELECT status FROM staging_observations").fetchone()[0] == "pending"
+
+
+def _shop(store, payments, orders):
+    layout, conn, _ = store
+    when = "2026-11-11T09:30:00+08:00"
+    (layout.inbox_drop_dir / "finance/pays.csv").write_text(
+        "system,native_id,counterparty,occurred_at,amount,currency,direction,status\n"
+        + "".join(f"bank,B{i},Shop,{when},{payment}\n" for i, payment in enumerate(payments)))
+    (layout.inbox_drop_dir / "orders/orders.csv").write_text(
+        "platform,order_id,merchant,occurred_at,sku_name,amount,currency,status\n"
+        + "".join(f"store,S{i},Shop,{when},Product{i},{order}\n" for i, order in enumerate(orders)))
+    ingestors.ingest_finance_csv(*store)
+    return ingestors.ingest_orders_csv(*store)
+
+
+@pytest.mark.parametrize(("payments", "orders"), [
+    (["25,USD,expense,paid"], ["25,CNY,paid"]),
+    (["25,CNY,income,paid"], ["25,CNY,paid"]),
+    (["-25,CNY,refund,paid"], ["25,CNY,paid"]),
+    (["25,CNY,expense,refunded"], ["25,CNY,paid"]),
+    (["25,CNY,expense,paid"], ["25,CNY,cancelled"]),
+    (["25,CNY,expense,pending"], ["25,CNY,paid"]),
+])
+def test_order_links_require_eligible_clearing_and_order(store, payments, orders):
+    assert _shop(store, payments, orders)["linked"] == 0
+    assert not store[1].execute("SELECT 1 FROM record_links").fetchone()
+
+
+@pytest.mark.parametrize(("payments", "orders"), [([25, 25], [25]), ([25], [25, 25]),
+                                                   ([25], [10, 15, 25]), ([10, 25], [10, 15])])
+def test_order_matching_leaves_both_sides_of_ambiguous_links_for_review(store, payments, orders):
+    info = _shop(store, [f"{p},CNY,expense,paid" for p in payments],
+                 [f"{o},CNY,paid" for o in orders])
+    assert info["linked"] == 0 and info["needs_review"] > 0
+    assert not store[1].execute("SELECT 1 FROM record_links").fetchone()
+
+
+def test_combined_order_payment_has_one_consistent_projection_and_cannot_be_reused(store):
+    layout, conn, _ = store
+    payments = ["25,USD,expense,settled"]
+    orders = ["10,USD,paid", "15,USD,paid"]
+    assert _shop(store, payments, orders)["linked"] == 2
+    assert _shop(store, payments, orders + ["25,USD,paid"])["linked"] == 0
+    linked = {r[0] for r in conn.execute("SELECT linked_record_id FROM record_links")}
+    def items():
+        row = conn.execute("SELECT payload_json FROM records WHERE entity_type='transaction'").fetchone()
+        return json.loads(row[0])["enrichment_items"]
+    assert len(linked) == 2
+    assert {i["order_record_id"] for i in items()} == linked
+    assert sum(i["amount_minor"] for i in items()) == 2500
+    removed = linked.pop()
+    lifecycle.forget_records(layout, conn, record_id=removed)
+    assert {i["order_record_id"] for i in items()} == linked
+    assert ingestors.link_orders_to_payments(conn) == 0

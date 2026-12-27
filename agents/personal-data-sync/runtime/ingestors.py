@@ -21,7 +21,6 @@ import re
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, timedelta
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -29,12 +28,11 @@ from zoneinfo import ZoneInfo
 import yaml
 
 try:
-    from . import bronze, calendar_events, db
+    from . import bronze, calendar_events, db, payments
     from .schema import (
         build_record,
         compute_dedup_key,
         compute_screen_cutoff_date,
-        generate_ulid,
         normalize_merchant,
         parse_decimal_to_minor,
         parse_iso_datetime,
@@ -43,13 +41,13 @@ try:
     from .security import AnchorVault, SecretScanner
 except ImportError:  # pragma: no cover
     import calendar_events
+    import payments
     import bronze  # type: ignore[no-redef]
     import db  # type: ignore[no-redef]
     from schema import (  # type: ignore[no-redef]
         build_record,
         compute_dedup_key,
         compute_screen_cutoff_date,
-        generate_ulid,
         normalize_merchant,
         parse_decimal_to_minor,
         parse_iso_datetime,
@@ -305,7 +303,6 @@ def ingest_finance_csv(
                 if amount_minor < 0:
                     amount_minor = abs(amount_minor)
                     amount_decimal = amount_decimal.lstrip("-")
-                    direction = "expense"
 
                 is_fee = any(kw in (desc + " " + category + " " + counterparty).lower() for kw in _BANK_FEE_KEYWORDS)
                 if not category:
@@ -337,6 +334,7 @@ def ingest_finance_csv(
                     "account_alias": account_alias,
                     "anchor_token": anchor_token,
                     "direction": direction,
+                    "payment_status": row.get("payment_status") or row.get("status") or row.get("交易状态") or "",
                     "category": category,
                     "amount_minor": amount_minor,
                     "amount_decimal": amount_decimal,
@@ -424,6 +422,7 @@ def ingest_orders_csv(
             sku_name = (row.get("sku_name") or row.get("item_name") or "").strip()
             merchant = (row.get("merchant") or platform).strip()
             card_last4 = (row.get("card_last4") or "").strip() or None
+            currency = (row.get("currency") or "CNY").strip().upper()
             norm_m = normalize_merchant(merchant, aliases)
 
             rec = build_record(
@@ -438,7 +437,7 @@ def ingest_orders_csv(
                 sensitivity="L2",
                 authority_tier=2,
                 confidence=1.0,
-                redacted_summary=f"{platform}订单: {sku_name} ({amount_decimal} CNY)",
+                redacted_summary=f"{platform}订单: {sku_name} ({amount_decimal} {currency})",
                 payload={
                     "platform": platform,
                     "order_id": order_id,
@@ -447,7 +446,9 @@ def ingest_orders_csv(
                     "normalized_merchant": norm_m,
                     "amount_minor": amount_minor,
                     "amount_decimal": amount_decimal,
-                    "currency": (row.get("currency") or "CNY").strip().upper(),
+                    "currency": currency,
+                    "payment_status": row.get("payment_status") or row.get("status") or "",
+                    "direction": (row.get("direction") or "expense").strip().lower(),
                     "card_last4": card_last4,
                     "is_financial_ledger_entry": False,  # Linked enrichment, never double-counted
                 },
@@ -462,7 +463,7 @@ def ingest_orders_csv(
             else:
                 stats["duplicates"] += 1
 
-    stats["linked"] = link_orders_to_payments(conn, aliases)
+    stats.update(payments.match(conn, aliases))
     db.record_sync_success(conn, "orders_csv", "consumption")
     return stats
 
@@ -472,90 +473,8 @@ def link_orders_to_payments(
     aliases: dict[str, str] | None = None,
     window_seconds: int = 300,
 ) -> int:
-    """Attach ecommerce_order records as enrichment_items under clearing transactions (§3.2.1).
-
-    Matching rule:
-    - |t1 - t2| <= 300s
-    - amount_minor matches (exact single-order or multi-order combined sum)
-    - card_last4 matches OR normalized merchant similarity >= 0.8
-    """
-    orders = conn.execute(
-        """
-        SELECT record_id, occurred_at_utc_ms, payload_json
-        FROM records
-        WHERE status = 'active' AND entity_type = 'ecommerce_order'
-        """
-    ).fetchall()
-    txs = conn.execute(
-        """
-        SELECT record_id, occurred_at_utc_ms, payload_json
-        FROM records
-        WHERE status = 'active'
-          AND entity_type IN ('transaction', 'payment_tx', 'fee_transaction')
-          AND COALESCE(json_extract(payload_json, '$.is_financial_ledger_entry'), 1) = 1
-        """
-    ).fetchall()
-
-    now_iso = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
-    linked_count = 0
-
-    for ord_row in orders:
-        op = json.loads(ord_row["payload_json"])
-        o_amt = int(op.get("amount_minor") or 0)
-        o_ms = int(ord_row["occurred_at_utc_ms"])
-        o_merch = op.get("normalized_merchant") or normalize_merchant(op.get("counterparty", ""), aliases)
-        o_last4 = op.get("card_last4")
-
-        for tx_row in txs:
-            if abs(int(tx_row["occurred_at_utc_ms"]) - o_ms) > window_seconds * 1000:
-                continue
-            tp = json.loads(tx_row["payload_json"])
-            t_amt = int(tp.get("amount_minor") or 0)
-            if t_amt != o_amt:
-                continue
-            t_merch = tp.get("normalized_merchant") or normalize_merchant(tp.get("counterparty", ""), aliases)
-            t_alias = str(tp.get("account_alias") or "")
-            card_match = bool(o_last4 and o_last4 in t_alias)
-            sim = SequenceMatcher(None, o_merch, t_merch).ratio() if (o_merch and t_merch) else 0.0
-            if not (card_match or sim >= 0.8 or (o_merch and o_merch in t_merch) or (t_merch and t_merch in o_merch)):
-                continue
-
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO record_links (
-                    link_id, primary_record_id, linked_record_id, link_type,
-                    match_confidence, metadata_json, created_at
-                ) VALUES (?, ?, ?, 'enrichment_item', ?, ?, ?)
-                """,
-                (
-                    f"lnk_{generate_ulid()}",
-                    tx_row["record_id"],
-                    ord_row["record_id"],
-                    1.0 if card_match else round(max(sim, 0.85), 3),
-                    json.dumps({"sku_name": op.get("sku_name"), "order_id": op.get("order_id")}, ensure_ascii=False),
-                    now_iso,
-                ),
-            )
-            if cur.rowcount > 0:
-                linked_count += 1
-                # Also enrich primary payload with enrichment_items list
-                items = list(tp.get("enrichment_items") or [])
-                entry = {
-                    "order_record_id": ord_row["record_id"],
-                    "sku_name": op.get("sku_name"),
-                    "amount_minor": o_amt,
-                }
-                if entry not in items:
-                    items.append(entry)
-                    tp["enrichment_items"] = items
-                    conn.execute(
-                        "UPDATE records SET payload_json = ? WHERE record_id = ?",
-                        (json.dumps(tp, ensure_ascii=False), tx_row["record_id"]),
-                    )
-            break
-
-    conn.commit()
-    return linked_count
+    """Compatibility wrapper returning the number of new order links."""
+    return payments.match(conn, aliases, window_seconds)["linked"]
 
 
 # ---------------------------------------------------------------------------

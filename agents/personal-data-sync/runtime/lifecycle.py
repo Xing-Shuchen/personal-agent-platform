@@ -18,12 +18,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 try:
-    from . import bronze, db, snapshot
+    from . import bronze, db, payments, snapshot
     from .schema import build_record
     from .security import AnchorVault
 except ImportError:  # pragma: no cover
     import bronze  # type: ignore[no-redef]
     import db  # type: ignore[no-redef]
+    import payments
     import snapshot  # type: ignore[no-redef]
     from schema import build_record  # type: ignore[no-redef]
     from security import AnchorVault  # type: ignore[no-redef]
@@ -115,6 +116,10 @@ def _commit_forget(
             # Domain purges and rebases can each exceed SQLite's variable limit.
             ids = json.dumps(list(targets))
             selected = "SELECT value FROM json_each(:ids)"
+            linked_payments = conn.execute(
+                f"SELECT DISTINCT primary_record_id FROM record_links WHERE link_type='enrichment_item' "
+                f"AND linked_record_id IN ({selected})", {"ids": ids},
+            ).fetchall()
             edits = bronze.plan_purge(layout.root, conn, targets) if purge_bronze else []
             bronze.rebase_step_sources(conn, edits)
             moved = {rid: move for edit in edits for rid, move in edit.moved.items()}
@@ -159,6 +164,9 @@ def _commit_forget(
                 conn.execute(
                     f"UPDATE records SET status='tombstoned' WHERE record_id IN ({selected})", {"ids": ids},
                 )
+
+            for (payment_id,) in linked_payments:
+                payments.refresh_items(conn, payment_id)
 
             job = {"request_key": key, "matched": len(rows), "bronze_purged": len(rows) if purge_bronze else 0,
                    "vacuum_pending": int(purge_bronze), "resumed": False}
