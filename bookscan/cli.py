@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -91,13 +92,19 @@ def _code_hash(*modules: str) -> str:
 
 
 def _cached_json(path: Path, compute):
-    if path.exists():
+    try:
         return json.loads(path.read_text(encoding="utf-8")), True
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        pass
     value = compute()
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    write_json(temporary, value)
-    temporary.replace(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        write_json(temporary, value)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return value, False
 
 
@@ -243,7 +250,7 @@ def run(config_path: Path, limit: int | None = None,
                    for p in pages], "epub": index.sha256 if index else None,
         "models": ocr.hashes, "version": __version__},
         sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + fingerprint
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + fingerprint
     output_root = Path(config.get("output_dir") or root / "output")
     output = output_root / run_id
     output.mkdir(parents=True, exist_ok=False)
@@ -253,7 +260,8 @@ def run(config_path: Path, limit: int | None = None,
     all_lines, all_groups, all_annotations, all_brackets, reviews, failures = [], [], [], [], [], []
     page_records = []
     cache_root = root / ".cache" / "bookscan-v0.1"
-    vision_code = _code_hash("vision.py", "inputs.py", "pagenum.py", "cli.py")
+    vision_code = _code_hash("vision.py", "inputs.py", "cli.py")
+    number_code = _code_hash("pagenum.py")
     ocr_code = _code_hash("vision.py")
     visual_hits = ocr_hits = 0
     for page in pages:
@@ -270,7 +278,7 @@ def run(config_path: Path, limit: int | None = None,
                 "rotation": page["rotation"], "deskew": page["deskew_degrees"],
                 "det_model": ocr.hashes["detection"],
                 "rec_model": ocr.hashes["recognition"], "selection": config.get("selection", {}),
-                "page_numbers": config.get("page_numbers", {}), "code": vision_code})
+                "code": vision_code})
             visual_path = cache_root / "visual" / f"{visual_key}.json"
 
             def compute_visual():
@@ -284,19 +292,10 @@ def run(config_path: Path, limit: int | None = None,
                                                 config.get("selection", {})), typical)
                 selected, reviews = associate(geometry, marks,
                                               config.get("selection", {}))
-                number_issue = None
-                try:
-                    number = (_empty_page_number() if not config.get("page_numbers", {}).get(
-                        "enabled", True) else detect_page_number(
-                            working, detections, ocr, page, config.get("page_numbers", {})))
-                except Exception as exc:
-                    number = _empty_page_number()
-                    number_issue = str(exc)
                 return {"detections": detections, "line_geometry": geometry,
                         "rejected_boxes": rejected,
                         "underline_candidates": marks, "selected": selected,
-                        "association_reviews": reviews, "page_number": number,
-                        "page_number_issue": number_issue}
+                        "association_reviews": reviews}
 
             visual, hit = _cached_json(visual_path, compute_visual)
             visual_hits += int(hit)
@@ -306,12 +305,20 @@ def run(config_path: Path, limit: int | None = None,
             marks = visual["underline_candidates"]
             selected = visual["selected"]
             candidate_reviews = visual["association_reviews"]
-            record["page_number"] = visual["page_number"]
-            if visual.get("page_number_issue"):
-                record["issues"].append("page_number_error")
-                failures.append({"stage": "page_number", "reason_code": "page_number_error",
-                                 "page_id": page["page_id"],
-                                 "detail": visual["page_number_issue"]})
+            # Ignore page numbers embedded by older visual caches. Only a
+            # completed recognition may enter the dedicated number cache.
+            number_options = config.get("page_numbers", {})
+            if number_options.get("enabled", True):
+                number_key = _cache_key({"visual": visual_key, "options": number_options,
+                                         "code": number_code})
+                try:
+                    record["page_number"], _ = _cached_json(
+                        cache_root / "page-number" / f"{number_key}.json",
+                        lambda: detect_page_number(working, detections, ocr, page, number_options))
+                except Exception as exc:
+                    record["issues"].append("page_number_error")
+                    failures.append({"stage": "page_number", "reason_code": "page_number_error",
+                                     "page_id": page["page_id"], "detail": str(exc)})
             page_reviews = []
             for item in candidate_reviews:
                 page_reviews.append({"page_id": page["page_id"],
