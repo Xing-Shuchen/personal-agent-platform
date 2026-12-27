@@ -14,12 +14,14 @@ coverage.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any
 
 import yaml
@@ -261,10 +263,59 @@ def _obsidian_literary_path(period: Any) -> Path | None:
     if vault is None:
         return None
     target = (vault / "Dairies" / str(period.start.year) /
-              f"summary_week_{period.label}.md").resolve()
-    if vault not in target.parents:
+              f"summary_week_{period.label}.md")
+    if vault not in target.resolve().parents or target.parent.resolve() != target.parent:
         raise ValueError("literary target escapes the configured Obsidian vault")
     return target
+
+
+def _write_literary_file(target: Path, data: bytes, *, projection: dict[str, Any] | None = None) -> bool:
+    """Private state is replaceable. In the vault require a matching publication receipt."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            if projection is not None:
+                try:
+                    os.link(staged, target)  # Exclusive publication, even on the first render.
+                    return True
+                except FileExistsError:
+                    if (target.is_symlink() or not target.is_file()
+                            or projection.get("obsidian_path") != str(target)
+                            or projection.get("obsidian_sha256") != hashlib.sha256(target.read_bytes()).hexdigest()):
+                        return False
+            os.replace(staged, target)
+            return True
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def _publish_literary(prepared: dict[str, Any], state: Path, vault: Path | None, data: bytes) -> dict[str, Any] | None:
+    receipt = state.with_suffix(".json")
+    with state.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            previous = json.loads(receipt.read_bytes())
+        except (FileNotFoundError, ValueError):
+            previous = {}
+        metadata = {k: prepared[k] for k in ("summary_revision", "summary_hash")}
+        if vault is not None:
+            if not _write_literary_file(vault, data, projection=previous if isinstance(previous, dict) else {}):
+                # Leave the last committed output and receipt together for a safe retry.
+                with tempfile.NamedTemporaryFile(dir=state.parent, prefix=state.stem + ".pending-",
+                                                 suffix=".md", delete=False) as draft:
+                    draft.write(data)
+                return {
+                    "status": "error", "failure_kind": "projection_conflict",
+                    "error": f"Weekly note is modified or unowned. Review the draft at {draft.name}",
+                    "metadata": {"obsidian_path": str(vault), "pending_path": draft.name},
+                }
+            metadata.update(obsidian_path=str(vault), obsidian_sha256=hashlib.sha256(data).hexdigest())
+        _write_literary_file(state, data)
+        _write_literary_file(receipt, (json.dumps(metadata, ensure_ascii=False) + "\n").encode())
+        return None
 
 
 def _missing_week_diaries(period: Any) -> list[str]:
@@ -749,17 +800,11 @@ def _complete_literary(payload: dict[str, Any]) -> dict[str, Any]:
         if leaked:
             raise ValueError("literary renderer exposed audit-layer material: " + ", ".join(leaked))
         state_target = _literary_path(prepared["summary_id"])
-        state_target.write_text(markdown + "\n", encoding="utf-8")
         period = resolve_period("week", prepared["period"]["label"], prepared["period"]["timezone"])
         vault_target = _obsidian_literary_path(period)
-        if vault_target is not None:
-            vault_target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = vault_target.with_suffix(vault_target.suffix + ".tmp")
-            temporary.write_text(markdown + "\n", encoding="utf-8")
-            os.replace(temporary, vault_target)
-        state_target.with_suffix(".json").write_text(json.dumps({
-            "summary_revision": prepared["summary_revision"], "summary_hash": prepared["summary_hash"],
-        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        conflict = _publish_literary(prepared, state_target, vault_target, (markdown + "\n").encode())
+        if conflict:
+            return conflict
         return {
             "status": "success", "response": "NO_REPLY",
             "metadata": {

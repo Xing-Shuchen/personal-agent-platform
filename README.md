@@ -60,6 +60,10 @@ The World Historian database defaults to `var/world-historian/chronicle.sqlite`.
 
 The Investment Specialist ledger defaults to `var/investment-specialist/ledger.sqlite` (or `${PAP_DATA_DIR}/investment-specialist/` when set); its watchlist, feeds, inbox, and snapshots all stay under that ignored directory. The optional online ingest stack (pdfplumber, pypdf, pypdfium2, feedparser, httpx — permissive licenses only) installs with `pip install -e '.[invest]'`; market quote backends (baostock/akshare/yfinance) are imported at runtime only when configured.
 
+### Weekly note conflicts
+
+Personal Historian replaces a weekly Obsidian note only when its path and content match the previous publication receipt. A first-time collision, a legacy note without a receipt, or a manual edit leaves the note intact. On `projection_conflict`, compare the private draft at `metadata.pending_path` with the vault note. To resume automatic updates, move the annotated copy to a separate filename, rerun the renderer for that week, and keep manual notes in the separate file.
+
 ## Sharing this project
 
 Share a fresh checkout or an archive of the current files without `.git/`, `var/`, `.venv/`, `.env*`, local media, or OpenClaw trajectories. Previous Git history may contain earlier personal paths or data; a new repository should start from a clean snapshot rather than pushing this history. Run `python3 scripts/check_release.py` before sharing.
