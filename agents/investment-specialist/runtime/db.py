@@ -370,6 +370,7 @@ def load_feeds(state_dir: Path) -> dict[str, Any]:
 # source_documents
 # ---------------------------------------------------------------------------
 
+@_ledger_write
 def insert_source_document(conn: sqlite3.Connection, doc: dict[str, Any], *, now: str | None = None) -> bool:
     """Register one source document; returns False (no write) on SHA-256 duplicate."""
     doc_id = doc.get("doc_id")
@@ -397,7 +398,6 @@ def insert_source_document(conn: sqlite3.Connection, doc: dict[str, Any], *, now
             doc.get("ingest_status") or "pending", now or now_iso(),
         ),
     )
-    conn.commit()
     return True
 
 
@@ -419,6 +419,7 @@ def list_documents(conn: sqlite3.Connection, *, status: str | None = None) -> li
     return [dict(row) for row in rows]
 
 
+@_ledger_write
 def update_document(conn: sqlite3.Connection, doc_id: str, **fields: Any) -> None:
     if not fields:
         return
@@ -432,7 +433,6 @@ def update_document(conn: sqlite3.Connection, doc_id: str, **fields: Any) -> Non
         f"UPDATE source_documents SET {assignments} WHERE doc_id = ?",
         (*[fields[key] for key in sorted(fields)], doc_id),
     )
-    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -497,6 +497,7 @@ def latest_snapshot(conn: sqlite3.Connection, canonical_id: str) -> dict[str, An
 # report_claims
 # ---------------------------------------------------------------------------
 
+@_ledger_write
 def insert_claim(conn: sqlite3.Connection, claim: dict[str, Any], *, now: str | None = None) -> int:
     for key in ("doc_id", "canonical_id"):
         if not claim.get(key):
@@ -506,7 +507,7 @@ def insert_claim(conn: sqlite3.Connection, claim: dict[str, Any], *, now: str | 
     if get_instrument(conn, claim["canonical_id"]) is None:
         upsert_instrument(conn, claim["canonical_id"], name=claim.get("instrument_name"),
                           watch_tier="candidate", now=now)
-    cursor = conn.execute(
+    conn.execute(
         """INSERT INTO report_claims
            (doc_id, canonical_id, rating_norm, target_price,
             fy1_year, fy1_eps_est, fy2_year, fy2_eps_est, fy3_year, fy3_eps_est,
@@ -545,7 +546,6 @@ def insert_claim(conn: sqlite3.Connection, claim: dict[str, Any], *, now: str | 
             claim.get("delta_verdict"), now or now_iso(),
         ),
     )
-    conn.commit()
     row = conn.execute(
         "SELECT claim_id FROM report_claims WHERE doc_id = ? AND canonical_id = ?",
         (claim["doc_id"], claim["canonical_id"]),
@@ -573,7 +573,7 @@ def recent_claims(
     sql = """SELECT c.*, d.institution AS institution, d.published_at AS published_at
              FROM report_claims c
              JOIN source_documents d ON d.doc_id = c.doc_id
-             WHERE c.canonical_id = ?"""
+             WHERE c.canonical_id = ? AND d.ingest_status = 'ingested'"""
     params: list[Any] = [canonical_id]
     if since_iso:
         sql += " AND c.created_at >= ?"

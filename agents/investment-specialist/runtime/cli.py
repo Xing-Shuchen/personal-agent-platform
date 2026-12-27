@@ -16,10 +16,10 @@ import json
 import math
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 try:
     from . import consensus_delta, db, pdf_ingest, quant_engine, signal_gate
@@ -179,16 +179,17 @@ def cmd_poll_feeds(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def _forecasts_to_fy_columns(forecasts: list[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(forecasts, list) or not 1 <= len(forecasts) <= 3:
+        raise consensus_delta.ConsensusError("claims[].forecasts requires 1 to 3 entries")
+    if any(not isinstance(f, dict) or f.get("year") is None or f.get("eps") is None for f in forecasts):
+        raise consensus_delta.ConsensusError("each forecast requires a year and EPS")
     pairs = sorted(
         ((int(item["year"]), float(item["eps"]), item)
-         for item in forecasts
-         if item.get("year") is not None and item.get("eps") is not None),
+         for item in forecasts),
         key=lambda pair: pair[0],
     )
-    if not pairs:
-        raise consensus_delta.ConsensusError("claims[].forecasts needs at least one {year, eps}")
-    if len(pairs) > 3:
-        pairs = pairs[:3]
+    if len({year for year, _, _ in pairs}) != len(pairs) or not all(math.isfinite(eps) for _, eps, _ in pairs):
+        raise consensus_delta.ConsensusError("forecasts must have distinct years and finite EPS")
     columns: dict[str, Any] = {}
     for index, (year, eps, item) in enumerate(pairs, start=1):
         columns[f"fy{index}_year"] = year
@@ -199,6 +200,33 @@ def _forecasts_to_fy_columns(forecasts: list[dict[str, Any]]) -> dict[str, Any]:
     return columns
 
 
+def _prepare_claims(raw_claims: Any) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    if not isinstance(raw_claims, list) or not raw_claims:
+        raise db.LedgerError("claims must be a nonempty list of objects")
+    prepared = []
+    seen = set()
+    for claim in raw_claims:
+        if not isinstance(claim, dict):
+            raise db.LedgerError("claims must be a list of objects")
+        cid = _normalize_any(claim.get("canonical_id"))
+        if cid in seen:
+            raise db.LedgerError(f"duplicate claim for {cid}")
+        seen.add(cid)
+        provenance = claim.get("provenance")
+        if not isinstance(provenance, list) or not provenance or any(
+            not isinstance(item, dict) or not item.get("page")
+            or not isinstance(item.get("quote"), str) or not item["quote"].strip()
+            for item in provenance
+        ):
+            raise db.LedgerError(f"{cid}: provenance requires nonempty {{page, quote}} evidence")
+        for key in ("catalyst_tags", "catalysts", "assumptions", "risks"):
+            if key in claim and not isinstance(claim[key], list):
+                raise db.LedgerError(f"{cid}: {key} must be a list")
+        columns = _forecasts_to_fy_columns(claim.get("forecasts"))
+        prepared.append((cid, claim, columns))
+    return prepared
+
+
 def cmd_ingest_claims(args: argparse.Namespace) -> int:
     state_dir, db_path = _resolve_state(args)
     conn = db.connect(db_path, state_dir=state_dir)
@@ -207,84 +235,76 @@ def cmd_ingest_claims(args: argparse.Namespace) -> int:
         if not isinstance(bundle, dict) or not bundle.get("doc_id"):
             raise db.LedgerError("bundle must be a JSON object with doc_id")
         doc_id = str(bundle["doc_id"])
-        document = db.get_document(conn, doc_id)
-        if document is None:
-            raise db.LedgerError(f"unknown doc_id {doc_id!r}; run scan-inbox/poll-feeds first")
-        config = load_profile_config()
-        consensus_config = config.get("consensus") or {}
+        prepared = _prepare_claims(bundle.get("claims"))
+        consensus_config = load_profile_config().get("consensus") or {}
         watchlist = db.load_watchlist(state_dir)
         now = datetime.now().astimezone()
         results: list[dict[str, Any]] = []
         candidates: list[signal_gate.SignalCandidate] = []
-        for raw_claim in bundle.get("claims") or []:
-            if not isinstance(raw_claim, dict):
-                raise db.LedgerError("claims must be a list of objects")
-            canonical_id = _normalize_any(raw_claim.get("canonical_id"))
-            instrument = db.upsert_instrument(
-                conn, canonical_id,
-                name=raw_claim.get("name"),
-                sector=raw_claim.get("sector"),
-                benchmark_id=(watchlist["benchmarks"].get(canonical_id.split(":")[0].upper())),
-            )
-            columns = _forecasts_to_fy_columns(raw_claim.get("forecasts") or [])
-            new_claim = {
-                "doc_id": doc_id,
-                "canonical_id": canonical_id,
-                "institution": document.get("institution") or "",
-                "published_at": document.get("published_at"),
-                "catalyst_tags": raw_claim.get("catalyst_tags") or [],
-                "catalysts": raw_claim.get("catalysts") or [],
-                **columns,
-            }
-            since = (now - timedelta(
-                days=int(consensus_config.get("lookback_days") or consensus_delta.LOOKBACK_DAYS_DEFAULT)
-            )).isoformat()
-            priors = db.recent_claims(conn, canonical_id, since_iso=since, exclude_doc_id=doc_id)
-            verdict = consensus_delta.judge(
-                new_claim, priors,
-                upgrade_pct=float(consensus_config.get("upgrade_pct") or consensus_delta.UPGRADE_PCT),
-                downgrade_pct=float(consensus_config.get("downgrade_pct") or consensus_delta.DOWNGRADE_PCT),
-                inline_band_pct=float(consensus_config.get("inline_band_pct") or consensus_delta.INLINE_BAND_PCT),
-                jaccard_floor=float(consensus_config.get("narrative_jaccard_floor")
-                                    or consensus_delta.NARRATIVE_JACCARD_FLOOR),
-            )
-            provenance = raw_claim.get("provenance")
-            if not isinstance(provenance, list) or not provenance:
-                raise db.LedgerError(
-                    f"{canonical_id}: provenance requires at least one {{page, quote}} entry"
+        with _publish_document(conn, state_dir, doc_id) as document:
+            # A corrected bundle replaces the published document. Preserve IDs
+            # for retained symbols and retire claims omitted from the revision.
+            symbols = [cid for cid, _, _ in prepared]
+            marks = ", ".join("?" for _ in symbols)
+            conn.execute(f"DELETE FROM report_claims WHERE doc_id = ? AND canonical_id NOT IN ({marks})",
+                         (doc_id, *symbols))
+            for canonical_id, raw_claim, columns in prepared:
+                instrument = db.upsert_instrument(
+                    conn, canonical_id, name=raw_claim.get("name"), sector=raw_claim.get("sector"),
+                    benchmark_id=watchlist["benchmarks"].get(canonical_id.split(":")[0].upper()),
                 )
-            record = {
-                "doc_id": doc_id,
-                "canonical_id": canonical_id,
-                "instrument_name": raw_claim.get("name"),
-                "rating_norm": normalize_rating(raw_claim.get("rating")),
-                "target_price": raw_claim.get("target_price"),
-                **columns,
-                "catalyst_tags": raw_claim.get("catalyst_tags") or [],
-                "catalysts": raw_claim.get("catalysts") or [],
-                "assumptions": raw_claim.get("assumptions") or [],
-                "risks": raw_claim.get("risks") or [],
-                "provenance": provenance,
-                "compared_fy_year": verdict["compared_fy_year"],
-                "eps_delta_pct": verdict["eps_delta_pct"],
-                "delta_verdict": verdict["delta_verdict"],
-            }
-            claim_id = db.insert_claim(conn, record)
-            claim_result = {
-                "claim_id": claim_id,
-                "canonical_id": canonical_id,
-                "compared_fy_year": verdict["compared_fy_year"],
-                "baseline_eps": verdict["baseline_eps"],
-                "baseline_kind": verdict["baseline_kind"],
-                "eps_delta_pct": verdict["eps_delta_pct"],
-                "narrative_jaccard": verdict["narrative_jaccard"],
-                "delta_verdict": verdict["delta_verdict"],
-                "created_at": db.now_iso(),
-            }
-            results.append(claim_result)
-            candidates.append(signal_gate.candidate_from_claim(instrument, claim_result))
-        # 阶段二完成：归档 pending 文档并标记 ingested。
-        _finalize_document(conn, state_dir, doc_id)
+                new_claim = {
+                    "doc_id": doc_id,
+                    "canonical_id": canonical_id,
+                    "institution": document.get("institution") or "",
+                    "published_at": document.get("published_at"),
+                    "catalyst_tags": raw_claim.get("catalyst_tags") or [],
+                    "catalysts": raw_claim.get("catalysts") or [],
+                    **columns,
+                }
+                since = (now - timedelta(
+                    days=int(consensus_config.get("lookback_days") or consensus_delta.LOOKBACK_DAYS_DEFAULT)
+                )).isoformat()
+                priors = db.recent_claims(conn, canonical_id, since_iso=since, exclude_doc_id=doc_id)
+                verdict = consensus_delta.judge(
+                    new_claim, priors,
+                    upgrade_pct=float(consensus_config.get("upgrade_pct") or consensus_delta.UPGRADE_PCT),
+                    downgrade_pct=float(consensus_config.get("downgrade_pct") or consensus_delta.DOWNGRADE_PCT),
+                    inline_band_pct=float(consensus_config.get("inline_band_pct") or consensus_delta.INLINE_BAND_PCT),
+                    jaccard_floor=float(consensus_config.get("narrative_jaccard_floor")
+                                        or consensus_delta.NARRATIVE_JACCARD_FLOOR),
+                )
+                record = {
+                    "doc_id": doc_id,
+                    "canonical_id": canonical_id,
+                    "instrument_name": raw_claim.get("name"),
+                    "rating_norm": normalize_rating(raw_claim.get("rating")),
+                    "target_price": raw_claim.get("target_price"),
+                    **columns,
+                    "catalyst_tags": raw_claim.get("catalyst_tags") or [],
+                    "catalysts": raw_claim.get("catalysts") or [],
+                    "assumptions": raw_claim.get("assumptions") or [],
+                    "risks": raw_claim.get("risks") or [],
+                    "provenance": raw_claim["provenance"],
+                    "compared_fy_year": verdict["compared_fy_year"],
+                    "eps_delta_pct": verdict["eps_delta_pct"],
+                    "delta_verdict": verdict["delta_verdict"],
+                }
+                claim_id = db.insert_claim(conn, record)
+                claim_result = {
+                    "doc_id": doc_id,
+                    "claim_id": claim_id,
+                    "canonical_id": canonical_id,
+                    "compared_fy_year": verdict["compared_fy_year"],
+                    "baseline_eps": verdict["baseline_eps"],
+                    "baseline_kind": verdict["baseline_kind"],
+                    "eps_delta_pct": verdict["eps_delta_pct"],
+                    "narrative_jaccard": verdict["narrative_jaccard"],
+                    "delta_verdict": verdict["delta_verdict"],
+                    "created_at": db.now_iso(),
+                }
+                results.append(claim_result)
+                candidates.append(signal_gate.candidate_from_claim(instrument, claim_result))
         gate_result = signal_gate.evaluate(conn, candidates) if candidates else None
         output = {
             "doc_id": doc_id,
@@ -301,25 +321,54 @@ def cmd_ingest_claims(args: argparse.Namespace) -> int:
         _emit_paplog("ingest_claims", {"doc_id": doc_id, "claims": len(results)})
         _print_json(output, pretty=args.pretty)
         return 0
-    except (db.LedgerError, consensus_delta.ConsensusError, json.JSONDecodeError) as exc:
+    except (ValueError, TypeError, OverflowError, sqlite3.Error, OSError) as exc:
         _print_json({"error": str(exc)}, pretty=args.pretty)
         return 1
     finally:
         conn.close()
 
 
-def _finalize_document(conn: Any, state_dir: Path, doc_id: str) -> None:
-    document = db.get_document(conn, doc_id)
-    if document is None:
-        return
-    extracted = document.get("extracted_path")
-    new_extracted = extracted
-    if extracted:
-        source = state_dir / extracted
-        if source.is_file():
-            new_extracted = pdf_ingest.move_to_archive(state_dir, source)
-    db.update_document(conn, doc_id, ingest_status="ingested",
-                       extracted_path=new_extracted, ingested_at=db.now_iso())
+@contextmanager
+def _publish_document(
+    conn: sqlite3.Connection, state_dir: Path, doc_id: str,
+) -> Iterator[dict[str, Any]]:
+    """Keep pending evidence readable until the entire document transaction commits."""
+    pending = staged = None
+    try:
+        with db.transaction(conn):
+            document = db.get_document(conn, doc_id)
+            if document is None:
+                raise db.LedgerError(f"unknown doc_id {doc_id!r}, run scan-inbox/poll-feeds first")
+            yield document
+            extracted = document.get("extracted_path")
+            if extracted:
+                source = state_dir / extracted
+                if not source.is_file() or source.is_symlink():
+                    raise db.LedgerError(f"missing extracted document for {doc_id}")
+                if source.parent.resolve() == (state_dir / "pending").resolve():
+                    pending = source
+                    target = state_dir / pdf_ingest.archive_relative_path(state_dir, source.name)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    # Exclusive link: never overwrite an unrelated archive. A prior
+                    # interrupted publish may already have linked this same inode.
+                    if not (target.is_file() and not target.is_symlink() and source.samefile(target)):
+                        target.hardlink_to(source)
+                        staged = target
+                    extracted = str(target.relative_to(state_dir))
+            db.update_document(conn, doc_id, ingest_status="ingested",
+                               extracted_path=extracted, ingested_at=db.now_iso())
+    except BaseException:
+        if staged is not None and staged.exists() and pending.samefile(staged):
+            staged.unlink()
+        raise
+    if pending is not None:
+        try:
+            if pending.samefile(state_dir / extracted):
+                pending.unlink()
+        except OSError as exc:
+            # The database and archive are already committed. Keep the redundant
+            # pending entry if a watcher has moved it or cleanup is unavailable.
+            _emit_paplog("pending_cleanup_failed", {"doc_id": doc_id, "error": str(exc)})
 
 
 def _normalize_any(raw: Any) -> str:

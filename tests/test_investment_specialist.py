@@ -702,7 +702,7 @@ def test_recent_claims_roundtrip(conn):
     db_mod.insert_source_document(conn, {
         "doc_id": "doc_" + "b" * 24, "source_channel": "pdf_inbox",
         "canonical_id": "CN:300750", "title": "旧研报", "institution": "券商A",
-        "published_at": _published(30)})
+        "published_at": _published(30), "ingest_status": "ingested"})
     claim_id = db_mod.insert_claim(conn, {
         "doc_id": "doc_" + "b" * 24, "canonical_id": "CN:300750",
         "fy1_year": 2026, "fy1_eps_est": 2.0, "fy2_year": 2027, "fy2_eps_est": 2.8,
@@ -1026,7 +1026,7 @@ def test_cli_ingest_claims_computes_fy_aligned_delta(capsys, cli_env):
     db_mod.insert_source_document(conn, {
         "doc_id": "doc_" + "1" * 24, "source_channel": "pdf_inbox",
         "canonical_id": "CN:300750", "title": "旧研报", "institution": "券商A",
-        "published_at": _published(30)})
+        "published_at": _published(30), "ingest_status": "ingested"})
     db_mod.insert_claim(conn, {
         "doc_id": "doc_" + "1" * 24, "canonical_id": "CN:300750",
         "fy1_year": 2026, "fy1_eps_est": 2.00, "fy2_year": 2027, "fy2_eps_est": 2.80,
@@ -1068,6 +1068,8 @@ def test_cli_ingest_claims_computes_fy_aligned_delta(capsys, cli_env):
     assert claim["delta_verdict"] == "DOWNGRADE"
     # holding + DOWNGRADE -> P1 候选进入门控
     assert result["json"]["gate"]["gate_calls"] == 1
+    calls = result["json"]["gate"]["allowed"] + result["json"]["gate"]["suppressed"]
+    assert new_doc_id in calls[0]["dedupe_key"]
 
     conn = db_mod.connect(db_path, state_dir=state)
     doc = db_mod.get_document(conn, new_doc_id)
@@ -1429,3 +1431,92 @@ def test_explicit_basis_one_is_not_an_unset_basis(split_scan, capsys, cli_env, b
     result = run_cli(capsys, "--db", str(db_path), "--state-dir", str(state), "ingest-thesis", str(path))
     assert result["rc"] == 0 and result["json"]["stop_loss"] == stop
     assert not scan(-2)["json"]["corporate_action_adjustments"]
+
+
+def _report_claim(cid, eps=1.25):
+    return {"canonical_id": cid, "forecasts": [{"year": 2028, "eps": eps}],
+            "provenance": [{"page": 2, "quote": "摘录"}]}
+
+
+@pytest.fixture
+def report_ledger(capsys, cli_env, monkeypatch):
+    state, db_path, _ = cli_env
+    db_mod.ensure_state_dirs(state)
+    conn = db_mod.connect(db_path)
+    monkeypatch.setattr(sg_mod, "_default_decide", lambda *a, **k: {"allowed": True, "reason": "test"})
+    monkeypatch.setattr(sg_mod, "is_dismissed", lambda *a, **k: False)
+
+    def publish(doc_id, claims, *, published=None, institution="机构甲"):
+        pending = state / "pending" / f"{doc_id}.md"
+        if db_mod.get_document(conn, doc_id) is None:
+            pending.write_text(f"报告 {doc_id}")
+            db_mod.insert_source_document(conn, {
+                "doc_id": doc_id, "institution": institution, "source_channel": "pdf_inbox",
+                "extracted_path": str(pending.relative_to(state)), "published_at": published,
+            })
+        path = state / "batch.json"
+        path.write_text(json.dumps({"doc_id": doc_id, "claims": claims}))
+        return run_cli(capsys, "--db", str(db_path), "--state-dir", str(state), "ingest-claims", str(path))
+
+    try:
+        yield conn, state, publish
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("bad", [
+    {"provenance": []}, {"provenance": [{"page": 1, "quote": " "}]},
+    {"forecasts": [{"year": "bad", "eps": 3}]}, {"canonical_id": "CN:600000"},
+])
+def test_bad_report_second_claim_never_leaks_partial_records_or_signals(report_ledger, bad):
+    conn, state, publish = report_ledger
+    first, last = _report_claim("CN:600000"), _report_claim("CN:600001")
+    result = publish("doc", [first, dict(last, **bad)])
+    assert result["rc"] == 1 and result["json"]["error"]
+    assert db_mod.get_document(conn, "doc")["ingest_status"] == "pending"
+    assert (state / "pending/doc.md").exists()
+    assert not db_mod.get_instrument(conn, "CN:600000")
+    assert not db_mod.recent_claims(conn, "CN:600000")
+    assert conn.execute("SELECT COUNT(*) FROM report_claims").fetchone()[0] == 0
+    assert publish("doc", [first, last])["rc"] == 0
+    assert len(db_mod.recent_claims(conn, "CN:600000")) == 1
+
+
+def test_report_finalization_failure_preserves_pending_and_published_revisions(report_ledger):
+    conn, state, publish = report_ledger
+    def block_publish():
+        conn.execute("CREATE TRIGGER block_publish BEFORE UPDATE OF ingest_status ON source_documents "
+                     "BEGIN SELECT RAISE(ABORT, 'finalize failed'); END")
+
+    first, last = _report_claim("CN:600000"), _report_claim("CN:600001")
+    block_publish()
+    assert publish("doc", [first, last])["rc"] == 1
+    assert (state / "pending/doc.md").read_text() == "报告 doc"
+    assert not list((state / "archive").rglob("*.md"))
+    assert not conn.execute("SELECT * FROM report_claims").fetchall()
+    conn.execute("DROP TRIGGER block_publish")
+    assert publish("doc", [first, last])["rc"] == 0
+    archived = state / db_mod.get_document(conn, "doc")["extracted_path"]
+    assert archived.read_text() == "报告 doc"
+    assert not (state / "pending/doc.md").exists()
+    before = db_mod.recent_claims(conn, "CN:600000")
+    revised = _report_claim("CN:600000", 2.0)
+    assert publish("doc", [revised, dict(last, provenance=[])])["rc"] == 1
+    block_publish()
+    assert publish("doc", [revised])["rc"] == 1
+    assert before == db_mod.recent_claims(conn, "CN:600000")
+    assert len(db_mod.recent_claims(conn, "CN:600001")) == 1
+    conn.execute("DROP TRIGGER block_publish")
+    for _ in range(2):
+        assert publish("doc", [revised])["rc"] == 0
+        stored, = db_mod.recent_claims(conn, "CN:600000")
+        assert stored["fy1_eps_est"] == 2.0 and stored["claim_id"] == before[0]["claim_id"]
+        assert db_mod.recent_claims(conn, "CN:600001") == []
+    assert list((state / "archive").rglob("*.md")) == [archived]
+
+
+@pytest.mark.parametrize("status", ["pending", "failed", "skipped"])
+def test_legacy_partial_claims_are_not_consensus_inputs(conn, status):
+    db_mod.insert_source_document(conn, {"doc_id": "sample", "source_channel": "rss_feed", "ingest_status": status})
+    db_mod.insert_claim(conn, {"doc_id": "sample", "canonical_id": "CN:600000", "fy1_year": 2028, "fy1_eps_est": 10})
+    assert not db_mod.recent_claims(conn, "CN:600000")
