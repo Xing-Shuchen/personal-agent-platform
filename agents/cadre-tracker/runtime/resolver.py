@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 try:
@@ -368,16 +369,28 @@ def _validate_ym(value: str | None, field_name: str, *, required: bool = False) 
     return value
 
 
-def _ensure_source(conn: sqlite3.Connection, bundle: dict[str, Any]) -> tuple[str, int]:
+def _event_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise CadreError(f"Invalid status or source timestamp: {value!r}") from exc
+
+
+def _ensure_source(conn: sqlite3.Connection, bundle: dict[str, Any]) -> tuple[str, int, str]:
     source_id = bundle.get("source_id")
     if not isinstance(source_id, str) or not source_id.strip():
         raise CadreError("bundle.source_id is required")
     row = conn.execute(
-        "SELECT source_id, credibility_tier FROM raw_sources WHERE source_id = ?",
+        "SELECT source_id, credibility_tier, published_at FROM raw_sources WHERE source_id = ?",
         (source_id,),
     ).fetchone()
     if row is not None:
-        return row["source_id"], int(row["credibility_tier"])
+        return row["source_id"], int(row["credibility_tier"]), row["published_at"]
 
     inline = bundle.get("source")
     if not isinstance(inline, dict):
@@ -386,6 +399,7 @@ def _ensure_source(conn: sqlite3.Connection, bundle: dict[str, Any]) -> tuple[st
     raw_content = str(inline.get("raw_content", ""))
     content_hash = str(inline.get("content_hash") or make_source_id(inline.get("url"), raw_content)[4:])
     tier = int(inline.get("credibility_tier", 2))
+    published = inline.get("published_at") or ""
     conn.execute(
         """INSERT INTO raw_sources
            (source_id, source_type, source_name, credibility_tier, url, title, published_at, content_hash, raw_content, ingest_status)
@@ -397,12 +411,12 @@ def _ensure_source(conn: sqlite3.Connection, bundle: dict[str, Any]) -> tuple[st
             tier,
             inline.get("url"),
             inline.get("title"),
-            inline.get("published_at", utc_now_iso()),
+            published,
             content_hash,
             raw_content,
         ),
     )
-    return source_id, tier
+    return source_id, tier, published
 
 
 def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str, Any]:
@@ -412,7 +426,7 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
     if str(bundle.get("schema_version")) != "1.0":
         raise CadreError(f"Unsupported schema_version: {bundle.get('schema_version')!r}")
 
-    source_id, source_tier = _ensure_source(conn, bundle)
+    source_id, source_tier, published = _ensure_source(conn, bundle)
     now_iso = utc_now_iso()
 
     stats: dict[str, Any] = {
@@ -426,6 +440,7 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
         "claims_inserted": 0,
         "needs_review_count": 0,
         "credibility_lock_blocks": [],
+        "historical_status_count": 0,
         "touched_person_ids": [],
         "shockwave_trigger_person_ids": [],
     }
@@ -473,6 +488,12 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
                     stats["needs_review_count"] += 1
                 continue
 
+            correction = p.get("status_correction", False)
+            if not isinstance(correction, bool) or (correction and "status" not in p):
+                raise CadreError("status_correction requires a boolean and an explicit status")
+            effective = _event_time(p.get("status_updated_at") or published)
+            effective_iso = effective.isoformat().replace("+00:00", "Z") if effective else None
+            apply_status = "status" in p
             cc_json = json.dumps(p["cc_membership"], ensure_ascii=False) if p.get("cc_membership") is not None else None
 
             if res.decision == "create_new":
@@ -496,8 +517,8 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
                         p.get("current_rank") or "副省部级",
                         cc_json,
                         status,
-                        p.get("status_updated_at") or now_iso,
-                        source_tier,
+                        effective_iso if apply_status else None,
+                        source_tier if apply_status else 4,
                         int(p.get("is_tracked_target", 1)),
                         p.get("wikidata_qid"),
                         p.get("summary_note"),
@@ -513,26 +534,32 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
                 new_lock = int(existing["credibility_lock"])
                 new_status_ts = existing["status_updated_at"]
 
-                if "status" in p and p["status"] != existing["status"]:
-                    if source_tier <= new_lock:
-                        new_status = p["status"]
-                        new_lock = source_tier
-                        new_status_ts = p.get("status_updated_at") or now_iso
-                        if new_status in ("under_investigation", "expelled", "anomaly_watch"):
-                            stats["shockwave_trigger_person_ids"].append(pid)
-                    else:
-                        stats["credibility_lock_blocks"].append(
-                            {
-                                "target": "persons.status",
-                                "person_id": pid,
-                                "existing_status": existing["status"],
-                                "existing_lock": new_lock,
-                                "attempted_status": p["status"],
-                                "incoming_tier": source_tier,
-                            }
-                        )
-                elif "status" in p and source_tier < new_lock:
-                    new_lock = source_tier
+                current_time = _event_time(new_status_ts)
+                stale = current_time is not None and (effective is None or effective < current_time)
+                trusted = source_tier <= new_lock
+                if apply_status and not trusted and status != new_status:
+                    stats["credibility_lock_blocks"].append({
+                        "target": "persons.status", "person_id": pid,
+                        "existing_status": new_status, "existing_lock": new_lock,
+                        "attempted_status": status, "incoming_tier": source_tier,
+                    })
+                if apply_status and not stale and effective == current_time and source_tier == new_lock:
+                    # At the same instant explicit corrections win. Use a stable key
+                    # between peer sources, never the arrival order of their bundles.
+                    prior = conn.execute(
+                        "SELECT is_correction, source_id FROM person_status_history "
+                        "WHERE person_id = ? AND is_current = 1", (pid,),
+                    ).fetchone()
+                    if prior:
+                        stale = (correction, source_id) < (prior["is_correction"], prior["source_id"])
+                    elif status != new_status and not correction:
+                        stale = True  # Legacy row without attributable history.
+                apply_status = apply_status and trusted and not stale
+                if apply_status:
+                    if status != new_status and status in ("under_investigation", "expelled", "anomaly_watch"):
+                        stats["shockwave_trigger_person_ids"].append(pid)
+                    new_status, new_status_ts, new_lock = status, effective_iso, source_tier
+                update_profile = trusted and not stale
 
                 conn.execute(
                     """UPDATE persons SET
@@ -543,7 +570,7 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
                          birth_place = COALESCE(birth_place, ?),
                          party_join_ym = COALESCE(party_join_ym, ?),
                          work_start_ym = COALESCE(work_start_ym, ?),
-                         current_rank = CASE WHEN ? <= credibility_lock AND ? IS NOT NULL THEN ? ELSE current_rank END,
+                         current_rank = COALESCE(?, current_rank),
                          cc_membership = COALESCE(?, cc_membership),
                          status = ?,
                          status_updated_at = ?,
@@ -560,20 +587,33 @@ def ingest_bundle(conn: sqlite3.Connection, bundle: dict[str, Any]) -> dict[str,
                         p.get("birth_place"),
                         party_join_ym,
                         work_start_ym,
-                        source_tier,
-                        p.get("current_rank"),
-                        p.get("current_rank"),
-                        cc_json,
+                        p.get("current_rank") if update_profile else None,
+                        cc_json if update_profile else None,
                         new_status,
                         new_status_ts,
                         new_lock,
                         p.get("wikidata_qid"),
-                        p.get("summary_note"),
+                        p.get("summary_note") if update_profile else None,
                         now_iso,
                         pid,
                     ),
                 )
                 stats["persons_updated"] += 1
+
+            if "status" in p:
+                if apply_status:
+                    conn.execute("UPDATE person_status_history SET is_current = 0 WHERE person_id = ? "
+                                 "AND is_current = 1", (pid,))
+                else:
+                    stats["historical_status_count"] += 1
+                conn.execute(
+                    """INSERT INTO person_status_history
+                       (person_id, source_id, status, effective_at, recorded_at, credibility_tier, is_correction, is_current)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(person_id, source_id, status, effective_at, is_correction)
+                       DO UPDATE SET is_current = excluded.is_current""",
+                    (pid, source_id, status, effective_iso or "", now_iso, source_tier, correction, apply_status),
+                )
 
             touched_persons.add(pid)
             bundle_ids.add(pid)

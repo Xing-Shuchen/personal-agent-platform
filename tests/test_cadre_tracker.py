@@ -839,7 +839,7 @@ def test_cli_end_to_end(tmp_path: Path, capsys):
     db_path = tmp_path / "cli_cadre.sqlite3"
     assert cli_mod.main(["--db", str(db_path), "migrate", "--seed"]) == 0
     mig_out = json.loads(capsys.readouterr().out)
-    assert mig_out["total"] == 4
+    assert mig_out["total"] == 5
     assert mig_out["seed"]["lineage_pairs_added"] >= 80
 
     bundle_path = tmp_path / "bundle.json"
@@ -1118,3 +1118,77 @@ def test_removed_roster_name_with_multiple_candidates_requires_review(cadre_conn
     pending, = resolver_mod.list_review_queue(conn)
     assert pending["subject_person_id"] is None
     assert [r["person_id"] for r in pending["payload"]["candidates"]] == ["a", "b"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cadre_status_as_of_event_time_is_independent_of_arrival_order(cadre_conn, reverse):
+    conn, _ = cadre_conn
+    person = dict(name="时序", birth_ym="1970-01")
+    early = dict(person, status="under_investigation", status_updated_at="2025-01-01T05:00:00+08:00",
+                 current_rank="副省部级", summary_note="早期资料")
+    late = dict(person, status="retired", status_updated_at="2025-01-01T00:00:00Z",
+                current_rank="正省部级", summary_note="更新资料")
+    records = [("early", early), ("late", late)]
+    if reverse:
+        records.reverse()
+    for sid, record in records:
+        _ingest_cadre(conn, sid, [record])
+    replay = _ingest_cadre(conn, "early", [early])
+    assert not replay["shockwave_trigger_person_ids"]
+    assert tuple(conn.execute(
+        "SELECT status, status_updated_at, current_rank, summary_note FROM persons"
+    ).fetchone()) == ("retired", "2025-01-01T00:00:00Z", "正省部级", "更新资料")
+    history = conn.execute(
+        "SELECT source_id, effective_at, recorded_at FROM person_status_history ORDER BY effective_at"
+    ).fetchall()
+    assert [(r[0], r[1]) for r in history] == [
+        ("early", "2024-12-31T21:00:00Z"), ("late", "2025-01-01T00:00:00Z")]
+    assert all(r["recorded_at"] for r in history)
+
+
+def test_latest_same_status_advances_date_and_undated_reports_do_not_overwrite(cadre_conn):
+    conn, _ = cadre_conn
+    p = dict(name="档案", birth_ym="1970-01")
+    _ingest_cadre(conn, "bio", [p], published_at="2026-06-01")
+    assert conn.execute("SELECT status_updated_at FROM persons").fetchone()[0] is None
+    for sid, published in [("first", "2021-01-01"), ("latest", "2025-01-01")]:
+        _ingest_cadre(conn, sid, [dict(p, status="retired")], published_at=published)
+    for sid, meta in [("older", {"published_at": "2023-11-01"}), ("missing", {})]:
+        result = _ingest_cadre(conn, sid, [dict(p, status="expelled")], **meta)
+        assert result["shockwave_trigger_person_ids"] == []
+    assert tuple(conn.execute("SELECT status, status_updated_at FROM persons").fetchone()) == (
+        "retired", "2025-01-01T00:00:00Z",
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_status_correction_wins_same_instant_without_overriding_source_lock(cadre_conn, reverse):
+    conn, _ = cadre_conn
+    p = dict(name="更正", birth_ym="1970-01", status_updated_at="2025-01-01T00:00:00Z")
+    records = [("official", dict(p, status="active")),
+               ("correction", dict(p, status="retired", status_correction=True))]
+    if reverse:
+        records.reverse()
+    for sid, record in records:
+        _ingest_cadre(conn, sid, [record], credibility_tier=1)
+    blocked = _ingest_cadre(conn, "low", [dict(p, status="expelled", status_correction=True)],
+                            credibility_tier=3)
+    assert blocked["credibility_lock_blocks"] and not blocked["shockwave_trigger_person_ids"]
+    assert tuple(conn.execute("SELECT status, credibility_lock FROM persons").fetchone()) == ("retired", 1)
+    assert conn.execute("SELECT COUNT(*) FROM person_status_history").fetchone()[0] == 3
+
+
+def test_legacy_status_keeps_its_date_after_migration_and_old_replay(cadre_conn):
+    conn, _ = cadre_conn
+    conn.execute("DROP TABLE person_status_history")
+    conn.execute("DELETE FROM schema_migrations WHERE version LIKE '0005_%'")
+    conn.execute(
+        "INSERT INTO persons(person_id, name, birth_ym, status, status_updated_at, credibility_lock) "
+        "VALUES ('legacy', '旧档', '1970-01', 'retired', '2025-03-01T08:00:00+08:00', 2)"
+    )
+    db_mod.migrate(conn)
+    assert not db_mod.migrate(conn)["applied"]
+    _ingest_cadre(conn, "old", [dict(name="旧档", birth_ym="1970-01", status="active")],
+                  published_at="2020-03-01T00:00:00Z")
+    assert conn.execute("SELECT status FROM persons").fetchone()[0] == "retired"
+    assert tuple(conn.execute("SELECT source_id, is_current FROM person_status_history").fetchone()) == ("old", 0)

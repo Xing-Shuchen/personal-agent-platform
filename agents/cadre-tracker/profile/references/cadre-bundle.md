@@ -30,7 +30,8 @@
 - `current_rank` (string): `正国级` / `副国级` / `正省部级` / `副省部级` / `正厅局级` / `其他`
 - `cc_membership` (array[string]): 如 `["二十届中央候补委员"]`
 - `status` (string): `active` | `anomaly_watch` | `retired` | `demoted` | `under_investigation` | `expelled` | `sentenced` | `deceased`
-- `status_updated_at` (string | null): UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`
+- `status_updated_at` 表示状态生效时间，使用 ISO-8601。省略时沿用信源的 `published_at`，没有日期的材料不能覆盖有日期的状态。时区统一为 UTC，无时区按 UTC 解读。
+- `status_correction` 可在明确更正同一生效时点的状态时设为 `true`，仍须遵守信源等级锁。不同来源同一时点、同等级且更正标志相同时，按来源 ID 稳定排序。显式状态写入 `person_status_history`，保留生效时间与录入时间。
 - `is_tracked_target` (int): `1` 核心副部级以上监控对象，`0` 被动关联入库
 - `wikidata_qid` (string | null): 如 `"Q9095615"`
 - `summary_note` (string | null)
