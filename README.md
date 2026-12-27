@@ -93,3 +93,11 @@ Personal Historian replaces a weekly Obsidian note only when its path and conten
 Share a fresh checkout or an archive of the current files without `.git/`, `var/`, `.venv/`, `.env*`, local media, or OpenClaw trajectories. Previous Git history may contain earlier personal paths or data; a new repository should start from a clean snapshot rather than pushing this history. Run `python3 scripts/check_release.py` before sharing.
 
 Architecture and protocol details are in `docs/`. This repository's `AGENTS.md` is the setup contract for Codex; users may customize their local installation without changing tracked defaults.
+
+### Maintaining the optional GitHub mirror
+
+[Sync Mirror from GitCode](.github/workflows/sync-gitcode.yml) runs every three hours when the repository variable `GITCODE_REPO_URL` is set. GitCode owns all branches and tags. The mirror copies rewrites and deletions, so changes made only on GitHub can be lost.
+
+Under **Settings → Secrets and variables → Actions**, set `GITCODE_REPO_URL` to the GitCode HTTPS clone URL without credentials. Store a read token for the source in `GITCODE_TOKEN`. For `GH_MIRROR_TOKEN`, use a fine-grained personal access token limited to the destination repository with [Contents and Workflows set to Read and write](https://docs.github.com/en/rest/git/refs#update-a-reference).
+
+After rotating the secret, open **Actions → Sync Mirror from GitCode → Run workflow** on the default branch. Check the summary for `GH_MIRROR_TOKEN`, the verified branch and tag count, and the expected commit. If the token is missing or invalid, the built-in `GITHUB_TOKEN` can sync ordinary changes but cannot update workflow files. [Pushes using the built-in token](https://docs.github.com/en/actions/concepts/security/github_token) also skip push-triggered CI.
