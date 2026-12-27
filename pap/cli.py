@@ -168,15 +168,9 @@ def _cmd_job_run(args: argparse.Namespace) -> int:
                 f"job {args.agent}/{args.job} is disabled in the manifest; "
                 "set enabled: true on the job to run it"
             )
-        job_args = dict(job.args)
-        job_args.update(_parse_kv(args.arg))
         result = run_mod.invoke(
-            root=root, spec=spec, skill=job.skill, args=job_args,
-            trigger={"type": "manual-job", "job_id": job.name},
-            run_log=_path_under(root, args.runs), runtime=job.runtime,
-            model=job.model,
-            runner_backend=job.runner,
-            command=job.command,
+            root=root, run_log=_path_under(root, args.runs),
+            **run_mod.job_invocation(spec, job, "manual-job", overrides=_parse_kv(args.arg)),
         )
     except (spec_mod.SpecError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

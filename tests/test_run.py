@@ -1150,3 +1150,37 @@ def test_runner_failure_probe_and_bad_opencode_usage_preserve_actual_response(tm
         '{"type":"text","text":"complete"}\n'
     )
     assert response == "complete"
+
+
+@pytest.mark.parametrize("kind", ["model", "command", "adapter", "zero", "negative", "argument",
+                                  "reference", "null-argument", "bad-runtime-env"])
+def test_invalid_preflight_always_finishes_without_spending_a_turn(tmp_path, monkeypatch, kind):
+    spec = load_spec(make_agent(tmp_path))
+    log = tmp_path / "runs.jsonl"
+    opts = {"skill": "sample-skill"}
+    if kind == "model":
+        monkeypatch.setenv("PAP_RUN_TIMEOUT_SECONDS", "30s")
+    elif kind == "command":
+        opts.update(runner_backend="command", command=["synthetic"])
+        monkeypatch.setenv("PAP_COMMAND_TIMEOUT_SECONDS", "no")
+    elif kind in {"adapter", "bad-runtime-env"}:
+        opts["runtime"] = "adapter"
+        adapter = tmp_path / "agents/sample/runtime/adapter.py"
+        adapter.parent.mkdir()
+        adapter.write_text("raise AssertionError('should not run')")
+        monkeypatch.setenv("PAP_RUNTIME_TIMEOUT_SECONDS" if kind == "adapter" else "PAP_RUN_TIMEOUT_SECONDS", "0")
+        monkeypatch.setattr("pap.run._runtime_call", lambda *_: pytest.fail("prepared invalid invocation"))
+    elif kind in {"zero", "negative"}:
+        opts["timeout_seconds"] = 0 if kind == "zero" else -4
+    elif kind in {"argument", "null-argument"}:
+        opts.update(runner_backend="command", command=["demo", 5 if kind == "argument" else "a\0b"])
+    else:
+        opts["skill"] = "historian-literary-renderer"
+        skill_dir = tmp_path / "agents/sample/profile/skills"
+        (skill_dir / "sample-skill").rename(skill_dir / opts["skill"])
+    result = invoke(root=tmp_path, spec=spec, **opts, run_log=log,
+                    command_runner=lambda *a, **kw: pytest.fail("invalid config launched a runner"))
+    assert result.status == "failed" and result.failure_kind == "config"
+    events = [json.loads(line) for line in log.read_bytes().split(b"\n") if line]
+    assert [row["event"] for row in events] == ["run.started", "run.completed"]
+    assert events[0]["run_id"] == events[1]["run_id"] and events[1]["retryable"] is False

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .delivery import delivery_summary, merge_deliveries
-from .spec import AgentSpec
+from .spec import AgentSpec, ProactiveJob
 from .state import append_jsonl, read_jsonl
 from .usage import probe_model_usage, session_failure, session_key, trajectory_tools
 from paplog import observe as paplog
@@ -327,7 +327,7 @@ def _runtime_call(runtime: Path, action: str, payload: dict[str, Any], env: dict
         if env.get("PAP_AGENT_ID") else {},
         attributes={"runtime_action": action},
         input=json.dumps(payload, ensure_ascii=False), text=True, capture_output=True,
-        env=env, timeout=int(os.environ.get("PAP_RUNTIME_TIMEOUT_SECONDS", "120")),
+        env=env, timeout=int(env.get("PAP_RUNTIME_TIMEOUT_SECONDS", "120")),
     )
     if completed.returncode:
         raise RuntimeError(completed.stderr.strip() or f"runtime {action} exited {completed.returncode}")
@@ -391,11 +391,47 @@ def _optional_observation(usage: dict[str, Any], stage: str) -> Iterator[None]:
         usage.setdefault("collection_errors", []).append({"stage": stage, "error_type": type(exc).__name__})
 
 
+def job_invocation(
+    spec: AgentSpec, job: ProactiveJob, trigger_type: str, *,
+    overrides: dict[str, Any] | None = None, **timing: Any,
+) -> dict[str, Any]:
+    """Build the same declared job contract for CLI and scheduler calls."""
+    args = {**job.args, **(overrides or {})}
+    if job.politics_route:
+        args["split_politics"] = True
+    return {
+        "spec": spec, "job": job, "skill": job.skill, "args": args, "runtime": job.runtime,
+        "model": job.model, "runner_backend": job.runner, "command": job.command,
+        "trigger": {**timing, "type": trigger_type, "job_id": f"{spec.name}/{job.name}",
+                    "job_name": job.name},
+    }
+
+
+def _timeout(key: str, default: int, override: int | None = None) -> int:
+    raw = os.environ.get(key, str(default)) if override is None else str(override)
+    if not raw.isdecimal() or len(raw) > 10 or not 0 < int(raw) <= 2_147_483_647:
+        raise ValueError(f"{key} must be a positive integer in seconds")
+    return int(raw)
+
+
+def _skill_input(path: Path, skill: str, command_only: bool) -> tuple[str, str]:
+    source = path.read_bytes()
+    text = "" if command_only else source.decode("utf-8")
+    if not command_only and skill == "historian-literary-renderer":
+        for reference in (path.parents[2] / "references/epistemology.md",
+                          path.parent / "references/weekly.md"):
+            if not reference.is_file():
+                raise ValueError(f"required skill reference not found: {reference}")
+            text += f"\n\n# Trusted reference: {reference.name}\n\n" + reference.read_text(encoding="utf-8")
+    return "sha256:" + hashlib.sha256(source).hexdigest(), text
+
+
 def invoke(
     *,
     root: Path,
     spec: AgentSpec,
     skill: str,
+    job: ProactiveJob | None = None,
     input_text: str = "",
     args: dict[str, Any] | None = None,
     trigger: dict[str, Any] | None = None,
@@ -454,23 +490,40 @@ def invoke(
     if runner_backend != "command":
         started_record.update({"model": model_name, "provider": provider_name,
                                "provider_rejection_fallback": spec.provider_rejection_fallback})
-    append_jsonl(run_log, started_record)
-    job = next((job for job in spec.jobs if job.name == job_name), None)
+    if job is None and job_name:
+        # Older library callers pass only the short job name in the trigger.
+        job = next((item for item in spec.jobs if item.name == job_name), None)
     missing = [key for key in job.requires_env if not os.environ.get(key, "").strip()] if job else []
-    if missing:
+    config_error = ""
+    agent_metadata = {"id": spec.name}
+    runtime_timeout = None
+    if not missing:
+        try:
+            command_only = runner_backend == "command"
+            timeout = (_timeout("PAP_COMMAND_TIMEOUT_SECONDS", 300, timeout_seconds) if command_only
+                       else _timeout("PAP_RUN_TIMEOUT_SECONDS", 900, timeout_seconds))
+            if command_only and (not isinstance(command, list) or not command or not all(
+                    isinstance(part, str) and part and "\0" not in part for part in command)):
+                raise ValueError("command runner requires non-empty string arguments without NUL")
+            if runtime:
+                runtime_timeout = _timeout("PAP_RUNTIME_TIMEOUT_SECONDS", 120)
+            skill_version, skill_text = _skill_input(skill_file, skill, command_only)
+            if spec.source_path and spec.source_path.is_file():
+                agent_metadata["definition_version"] = "sha256:" + hashlib.sha256(spec.source_path.read_bytes()).hexdigest()
+        except (OSError, ValueError) as exc:
+            config_error = str(exc)
+    append_jsonl(run_log, started_record)
+    if missing or config_error:
         completed_at = _now().isoformat(timespec="seconds")
-        error = "Missing required environment variables: " + ", ".join(missing)
+        error = config_error or "Missing required environment variables: " + ", ".join(missing)
+        status, code = ("skipped", 0) if missing else ("failed", 1)
         append_jsonl(run_log, {"event": "run.completed", "run_id": run_id,
                      "agent_id": spec.name, "job_id": job_id, "skill": skill,
-                     "status": "skipped", "failure_kind": "config", "retryable": False,
-                     "returncode": 0, "error": error, "completed_at": completed_at,
+                     "status": status, "failure_kind": "config", "retryable": False,
+                     "returncode": code, "error": error, "completed_at": completed_at,
                      "usage": {}})
-        return RunResult(run_id, spec.name, skill, "skipped", 0, "", error,
+        return RunResult(run_id, spec.name, skill, status, code, "", error,
                          started.isoformat(timespec="seconds"), completed_at, {}, "config")
-    skill_version = "sha256:" + hashlib.sha256(skill_file.read_bytes()).hexdigest()
-    agent_metadata = {"id": spec.name}
-    if spec.source_path and spec.source_path.is_file():
-        agent_metadata["definition_version"] = "sha256:" + hashlib.sha256(spec.source_path.read_bytes()).hexdigest()
     scheduler_timing = _queue_timing(trigger, started)
     paplog.event("pap.run.started", kind="operation", trace=run_trace, phase="started", subject={"type": "run", "id": run_id},
                  attributes={"trigger": trigger or {"type": "manual"}, "started_at": started.isoformat(),
@@ -544,22 +597,9 @@ def invoke(
         return None
 
     runner = command_runner or subprocess.run
-    skill_text = ""
-    if runner_backend != "command":
-        skill_text = skill_file.read_text(encoding="utf-8")
-    if runner_backend != "command" and skill == "historian-literary-renderer":
-        reference_files = [
-            profile_dir / "references" / "epistemology.md",
-            skill_file.parent / "references" / "weekly.md",
-        ]
-        for reference_file in reference_files:
-            if not reference_file.is_file():
-                raise ValueError(f"required skill reference not found: {reference_file}")
-            skill_text += (
-                f"\n\n# Trusted reference: {reference_file.name}\n\n"
-                + reference_file.read_text(encoding="utf-8")
-            )
     env = os.environ.copy()
+    if runtime_timeout is not None:
+        env["PAP_RUNTIME_TIMEOUT_SECONDS"] = str(runtime_timeout)
     model_route = {
         "routing_profile": env.get("PAP_ROUTING_PROFILE"),
         "credential_profile": env.get("PAP_CREDENTIAL_PROFILE"),
@@ -640,14 +680,13 @@ def invoke(
                     if isinstance(prepared.get("metadata"), dict):
                         usage["runtime"].update(prepared["metadata"])
     tmp_path: str | None = None
-    if runner_backend != "command":
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tmp_file:
-            tmp_file.write(_prompt(skill, skill_text, input_text, args, runner_backend))
-            tmp_path = tmp_file.name
     try:
         if error:
             raise InvokeConfigError(error) if failure_kind == "config" else RuntimeError(error)
-        timeout = timeout_seconds or int(os.environ.get("PAP_COMMAND_TIMEOUT_SECONDS" if runner_backend == "command" else "PAP_RUN_TIMEOUT_SECONDS", "300" if runner_backend == "command" else "900"))
+        if runner_backend != "command":
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tmp_file:
+                tmp_path = tmp_file.name
+                tmp_file.write(_prompt(skill, skill_text, input_text, args, runner_backend))
         if runner_backend == "command":
             if command is None:
                 raise InvokeConfigError("command runner requires command")
@@ -839,7 +878,7 @@ def invoke(
         failure_kind = "launch"
         # The runner never started, so there is no session to attribute usage to.
         invoked = False
-    except InvokeConfigError as exc:
+    except (InvokeConfigError, ValueError) as exc:
         error = str(exc)
         returncode = 1
         failure_kind = "config"
@@ -852,8 +891,9 @@ def invoke(
         failure_kind = failure_kind or "runtime"
     finally:
         if tmp_path is not None:
-            Path(tmp_path).unlink(missing_ok=True)
-            Path(tmp_path + ".response").unlink(missing_ok=True)
+            for temporary in (tmp_path, tmp_path + ".response"):
+                with _optional_observation(usage, "prompt_cleanup"):
+                    Path(temporary).unlink(missing_ok=True)
     if invoked and probe is not None and runner_backend == "openclaw":
         # §31: what the model actually consumed is the runner's to report.  This
         # asks after the turn — including after a failed or timed-out one, which

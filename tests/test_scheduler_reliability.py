@@ -464,3 +464,28 @@ def test_tick_accepts_utc_suffix_for_both_cli_time_and_stored_slots(tmp_path, mo
     path.write_text(json.dumps(data))
     assert cli.main(args) == 0
     assert calls == [KEY]
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_manual_and_scheduled_jobs_share_prerequisites_and_identity(tmp_path, monkeypatch, available):
+    from pap import run
+    platform(tmp_path, schedule="0 10 * * *", requires_env=["PAP_DEMO_INPUT"], args={"version": 1})
+    monkeypatch.setenv("PAP_DEMO_INPUT", "input" if available else "   ")
+    calls = []
+    def fake(cmd, **options):
+        calls.append(options["env"]["PAP_JOB_ID"])
+        return subprocess.CompletedProcess(cmd, 0, "NO_REPLY", "")
+    actual = run.invoke
+    monkeypatch.setattr(run, "invoke", lambda **kw: actual(**kw, command_runner=fake))
+    assert cli.main(["job", "run", KEY, "--root", str(tmp_path), "--arg", "version=2"]) == 0
+    scheduled, = scheduler.tick(tmp_path, now=NOW, command_runner=fake)
+    status = "success" if available else "skipped"
+    assert scheduled.run.status == status
+    manual, timer = run.runs(tmp_path / "var/state/runs.jsonl")
+    assert [row["status"] for row in (manual, timer)] == [status, status]
+    assert [row["trigger"]["job_name"] for row in (manual, timer)] == ["job", "job"]
+    assert manual["job_id"] == timer["job_id"] == KEY
+    assert manual["args"]["version"] == 2 and timer["args"]["version"] == 1
+    assert calls == ([KEY, KEY] if available else [])
+    assert cli.main(["invoke", "sample", "demo", "--root", str(tmp_path)]) == 0
+    assert calls[-1] == ""

@@ -21,7 +21,7 @@ from .delivery import (
     DELIVERY_RETRY_DELAY, MAX_DELIVERY_ATTEMPTS, DeliveryQueue, DeliveryResult,
     delivery_summary, merge_deliveries, message_id as delivery_id,
 )
-from .run import RunResult, invoke, is_retryable, normalize_terminal_response
+from .run import RunResult, invoke, is_retryable, job_invocation, normalize_terminal_response
 from .schedule import matches_schedule
 from .spec import AgentSpec, ProactiveJob, load_platform, parse_deliver_at
 from .state import append_jsonl, load_json, save_json
@@ -688,28 +688,11 @@ def _dispatch_due_job(
     _observe("pap.schedule.dispatched", job={"id": due.key}, agent={"id": due.spec.name},
                  attributes={"scheduled_for": due.slot.isoformat(), "dispatched_at": dispatched_at.isoformat(), "jitter_minutes": due.jitter_minutes, "tracking_class": due.spec.proactive_class, "target_interval_s": _target_interval_seconds(due.job.schedule)})
     result = invoke(
-        root=root,
-        spec=due.spec,
-        skill=due.job.skill,
-        args=({**due.job.args, "split_politics": True}
-              if due.job.politics_route else due.job.args),
-        trigger={
-            "type": "schedule",
-            # Use the same stable key emitted by due/dispatched events so
-            # one job filter follows the entire scheduler-to-run trace.
-            "job_id": due.key,
-            "job_name": due.job.name,
-            "claim_id": due.claim_id,
-            "scheduled_for": due.slot.isoformat(),
-            "dispatched_at": dispatched_at.isoformat(),
-            "jitter_minutes": due.jitter_minutes,
-        },
-        run_log=run_log,
-        command_runner=command_runner,
-        runtime=due.job.runtime,
-        model=due.job.model,
-        runner_backend=due.job.runner,
-        command=due.job.command,
+        root=root, run_log=run_log, command_runner=command_runner,
+        **job_invocation(
+            due.spec, due.job, "schedule", claim_id=due.claim_id, scheduled_for=due.slot.isoformat(),
+            dispatched_at=dispatched_at.isoformat(), jitter_minutes=due.jitter_minutes,
+        ),
     )
     # Link the run before publishing branches. A concurrent worker can drain
     # one while this tick is still sending another.
