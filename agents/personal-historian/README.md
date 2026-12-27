@@ -19,3 +19,18 @@ pap job run personal-historian historian-weekly-literary-render --arg period=202
 ```
 
 重新生成会调用模型。已有笔记与上次导出记录不一致时，新稿保留在状态目录中，供手动核对。
+
+
+## 测试范围
+
+普通 `make test` 使用仓库内的合成日志 `tests/fixtures/historian/revisions.jsonl` 验证修订、重建进度和卡片引用。它忽略相邻的交接仓库和部署用的 `PERSONAL_HISTORIAN_ROOT`。pytest 会分别报告未选择的外部代码集成测试和外部日志测试。
+
+需要验证完整交接协议时，显式指定含源码、模式、策略和公开事件样本的交接仓库。下面的命令也会让交接代码重放同一份合成日志，覆盖原先依赖本机日志的用例。
+
+```bash
+PAP_TEST_HISTORIAN_ROOT=../personal-historian-handoff \
+PAP_TEST_HISTORIAN_JOURNAL=tests/fixtures/historian/revisions.jsonl \
+.venv/bin/python -m pytest -q -ra tests/test_historian*.py
+```
+
+只设置第一个变量会排除外部日志用例。第二个变量只接受单个显式选择的 JSONL 文件，测试在临时目录中复制该文件，结束后清理。缺少显式指定的依赖会导致测试失败。

@@ -12,6 +12,7 @@ import yaml
 
 @pytest.fixture
 def weekly(tmp_path, monkeypatch):
+    monkeypatch.setenv("PERSONAL_HISTORIAN_ROOT", str(tmp_path / "no-handoff"))
     path = Path(__file__).parents[1] / "agents/personal-historian/runtime/historian.py"
     spec = importlib.util.spec_from_file_location("literary_adapter", path)
     adapter = importlib.util.module_from_spec(spec)

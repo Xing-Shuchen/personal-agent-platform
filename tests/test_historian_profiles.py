@@ -18,7 +18,7 @@ import pytest
 
 REPO = Path(__file__).parents[1]
 PROFILE = REPO / "agents/personal-historian/profile"
-HISTORIAN_ROOT = Path(os.environ.get("PERSONAL_HISTORIAN_ROOT", REPO.parent / "personal-historian-handoff"))
+HISTORIAN_ROOT = Path(os.environ.get("PAP_TEST_HISTORIAN_ROOT") or REPO / "tests/fixtures/historian").resolve()
 SCHEMAS = HISTORIAN_ROOT / "schemas"
 
 #: skill -> (contract file, schema, artifact type)
@@ -34,7 +34,7 @@ CONTRACTS = {
         "period-summary.v1.schema.json", "historian.period-summary.v1"),
 }
 
-pytestmark = pytest.mark.skipif(not SCHEMAS.is_dir(), reason="historian checkout unavailable")
+pytestmark = pytest.mark.historian_handoff
 
 
 def _schema(name):

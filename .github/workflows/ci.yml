@@ -40,8 +40,8 @@ jobs:
       - name: Validate platform specs
         run: python -m pap.cli validate
 
-      - name: Test suite
-        run: python -m pytest -q
+      - name: Offline tests including the synthetic Historian journal contract
+        run: python -m pytest -q -ra
 
       - name: Librarian runtime tests (outside default testpaths)
         run: python -m pytest -q agents/librarian/runtime/tests

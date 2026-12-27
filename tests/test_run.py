@@ -328,6 +328,7 @@ def test_declared_runtime_can_finish_not_ready_without_model_turn(tmp_path, monk
     root = Path(__file__).parents[1]
     spec = load_spec(root / "agents/personal-historian/agent.yaml")
     monkeypatch.delenv("PERSONAL_HISTORIAN_WATERMARKS_JSON", raising=False)
+    monkeypatch.setenv("PERSONAL_HISTORIAN_ROOT", str(tmp_path / "no-handoff"))
     # Hermetic: point discovery at empty state so this test does not depend on
     # whatever the developer happens to have collected locally.  Readiness is
     # unmet because there is no state to read, not because the default path is

@@ -40,3 +40,7 @@ paplog = ["*.json"]
 # The office-floor Python projector tests ship beside the TypeScript contract
 # tests; collect them too so `make test` covers everything runnable offline.
 testpaths = ["tests", "agent-office-floor/tests"]
+markers = [
+    "historian_handoff: integration with an explicitly selected Historian checkout",
+    "historian_journal: replay only an explicitly selected external revision journal",
+]

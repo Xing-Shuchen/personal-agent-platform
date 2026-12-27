@@ -22,20 +22,12 @@ import pytest
 
 REPO = Path(__file__).parents[1]
 ADAPTER = REPO / "agents/personal-historian/runtime/historian.py"
-HISTORIAN_ROOT = Path(os.environ.get("PERSONAL_HISTORIAN_ROOT", REPO.parent / "personal-historian-handoff"))
-INTERPRETER = os.environ.get("PAP_RUNTIME_PYTHON") or shutil.which("python3") or sys.executable
+HISTORIAN_ROOT = Path(os.environ.get("PAP_TEST_HISTORIAN_ROOT") or REPO / "tests/fixtures/historian").resolve()
+INTERPRETER = sys.executable
 STAMP = "2026-09-13T00:00:00+00:00"
 
 
-def _drivable() -> bool:
-    if not (HISTORIAN_ROOT / "historian" / "summarization").is_dir():
-        return False
-    probe = subprocess.run([INTERPRETER, "-c", "import jsonschema, yaml"],
-                           capture_output=True, text=True, check=False)
-    return probe.returncode == 0
-
-
-pytestmark = pytest.mark.skipif(not _drivable(), reason="historian checkout or adapter dependencies unavailable")
+pytestmark = pytest.mark.historian_handoff
 
 DRIVER = r'''
 import importlib.util, json, os, sys

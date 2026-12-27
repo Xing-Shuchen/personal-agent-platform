@@ -10,35 +10,15 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
-import pytest
-
 REPO = Path(__file__).parents[1]
 ADAPTER = REPO / "agents/personal-historian/runtime/historian.py"
-HISTORIAN_ROOT = Path(os.environ.get("PERSONAL_HISTORIAN_ROOT", REPO.parent / "personal-historian-handoff"))
+HISTORIAN_ROOT = Path(os.environ.get("PAP_TEST_HISTORIAN_ROOT") or REPO / "tests/fixtures/historian").resolve()
 
-#: The adapter has its own dependencies (jsonschema, PyYAML), so it runs under
-#: the same interpreter resolution PAP uses for its runtime calls.
-INTERPRETER = os.environ.get("PAP_RUNTIME_PYTHON") or shutil.which("python3") or sys.executable
-
-
-def _adapter_is_loadable() -> bool:
-    if not (HISTORIAN_ROOT / "historian" / "summarization").is_dir():
-        return False
-    probe = subprocess.run(
-        [INTERPRETER, "-c", "import jsonschema, yaml"],
-        capture_output=True, text=True, check=False,
-    )
-    return probe.returncode == 0
-
-
-pytestmark = pytest.mark.skipif(
-    not _adapter_is_loadable(),
-    reason="the historian checkout or the adapter's dependencies are unavailable",
-)
+# Subprocesses use the test environment's installed dependencies.
+INTERPRETER = sys.executable
 
 DISCOVER_SCRIPT = (
     "import json, sys;"
@@ -153,7 +133,7 @@ def test_an_absent_collection_root_is_not_an_error(tmp_path):
 def _adapter_script(body: str) -> str:
     return (
         "import importlib.util, os, sys;"
-        f"sys.path.insert(0, {str(HISTORIAN_ROOT)!r});"
+        f"os.environ['PERSONAL_HISTORIAN_ROOT']={str(HISTORIAN_ROOT)!r};"
         f"spec=importlib.util.spec_from_file_location('adapter', {str(ADAPTER)!r});"
         "module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module);"
         + body

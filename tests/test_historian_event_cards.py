@@ -2,8 +2,8 @@
 
 Hermetic: the Event revision journal is synthesized at runtime from the
 historian repository's own synthetic Event fixture, and the artifact store is a
-temporary directory.  No real personal history is read and no canonical artifact
-is written.
+temporary directory. The external journal test requires a separate explicit
+opt-in and only stages that one file.
 """
 
 from __future__ import annotations
@@ -22,24 +22,13 @@ import pytest
 
 REPO = Path(__file__).parents[1]
 ADAPTER = REPO / "agents/personal-historian/runtime/historian.py"
-HISTORIAN_ROOT = Path(os.environ.get("PERSONAL_HISTORIAN_ROOT", REPO.parent / "personal-historian-handoff"))
+HISTORIAN_ROOT = Path(os.environ.get("PAP_TEST_HISTORIAN_ROOT") or REPO / "tests/fixtures/historian").resolve()
 EVENT_FIXTURE = HISTORIAN_ROOT / "examples" / "events" / "parser-morning.revision-2.event.json"
 
-INTERPRETER = os.environ.get("PAP_RUNTIME_PYTHON") or shutil.which("python3") or sys.executable
+INTERPRETER = sys.executable
 
 
-def _adapter_is_drivable() -> bool:
-    if not (HISTORIAN_ROOT / "historian" / "summarization").is_dir() or not EVENT_FIXTURE.is_file():
-        return False
-    probe = subprocess.run([INTERPRETER, "-c", "import jsonschema, yaml"],
-                           capture_output=True, text=True, check=False)
-    return probe.returncode == 0
-
-
-pytestmark = pytest.mark.skipif(
-    not _adapter_is_drivable(),
-    reason="the historian checkout or the adapter's dependencies are unavailable",
-)
+pytestmark = pytest.mark.historian_handoff
 
 #: Drives prepare/complete in a subprocess for one synthetic journal + store.
 DRIVER = r'''
@@ -223,19 +212,30 @@ def test_a_card_without_evidence_is_rejected(tmp_path):
     assert not (harness.store / "artifacts.jsonl").exists()
 
 
-@pytest.mark.skipif(not (HISTORIAN_ROOT / "revisions" / "revisions.jsonl").is_file(),
-                    reason="no local revision journal")
-def test_the_real_journal_yields_a_preparable_event(tmp_path):
-    """The adapter must cope with the real journal shape, not only fixtures."""
-    harness = Harness(tmp_path)
-    shutil.rmtree(harness.revisions)
-    shutil.copytree(HISTORIAN_ROOT / "revisions", harness.revisions)
-    prepared = harness.run("prepare", "real1")
-    assert prepared["status"] == "ready"
-    fixed = harness.first("real1")
-    assert fixed["event_card_id"].startswith("event-card:")
-    assert fixed["revision"] == 1
-    assert len(fixed["event_ref"]["content_hash"]) == 64
+def _check_journal(source: Path):
+    # Do not retain an external journal in pytest's last-N temporary trees.
+    with tempfile.TemporaryDirectory() as directory:
+        harness = Harness(Path(directory))
+        shutil.copyfile(source, harness.revisions / "revisions.jsonl")
+        prepared = harness.run("prepare", "journal")
+        assert prepared["status"] == "ready"
+        fixed = harness.first("journal")
+        assert fixed["event_card_id"].startswith("event-card:")
+        assert fixed["revision"] == 1
+        assert len(fixed["event_ref"]["content_hash"]) == 64
+        return fixed
+
+
+def test_versioned_journal_contract_with_real_handoff():
+    fixed = _check_journal(REPO / "tests/fixtures/historian/revisions.jsonl")
+    assert fixed["event_ref"]["revision"] == 2
+    assert fixed["event_card_id"] == "event-card:fixture-week"
+
+
+@pytest.mark.historian_journal
+def test_the_real_journal_yields_a_preparable_event():
+    """Only the file explicitly selected for this run may be copied."""
+    _check_journal(Path(os.environ["PAP_TEST_HISTORIAN_JOURNAL"]))
 
 
 def _stored_records(store_dir):

@@ -13,4 +13,4 @@ install-preview:
 	$(PYTHON) scripts/install_agents.py
 
 test:
-	.venv/bin/python -m pytest -q
+	.venv/bin/python -m pytest -q -ra
