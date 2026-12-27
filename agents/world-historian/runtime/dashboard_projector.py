@@ -8,6 +8,7 @@ can continue using the preceding generation during a rebuild.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import shutil
 import sqlite3
 import tempfile
 from collections import defaultdict
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -651,69 +653,107 @@ def publish(db_path: Path, output: Path, *, note_index: Path | None = None,
     generations = output / "generations"
     generations.mkdir(exist_ok=True, mode=0o700)
     generations.chmod(0o700)
-    with tempfile.TemporaryDirectory(prefix="dashboard-snapshot-") as scratch:
-        snapshot = Path(scratch) / "source.sqlite"
-        source = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-        target = sqlite3.connect(snapshot)
-        try:
-            source.backup(target)
-        finally:
-            source.close()
-            target.close()
-        digest = hashlib.sha256(snapshot.read_bytes())
-        for optional in (note_index, location_registry):
-            if optional and optional.exists():
-                digest.update(optional.read_bytes())
-        if vault_dir:
-            note_paths = _thread_note_paths(note_index, vault_dir)
-            annotations = _manual_annotations(vault_dir, note_paths)
-            digest.update(json.dumps((note_paths, annotations), sort_keys=True).encode())
-        else:
-            note_paths = _thread_note_paths(note_index, None)
-            annotations = {}
-        revision = digest.hexdigest()[:20]
-        generation_digest = digest.copy()
-        generation_digest.update(Path(__file__).read_bytes())
-        generation = f"{SCHEMA}-{GENERATOR}-{generation_digest.hexdigest()[:20]}"
-        final = generations / generation
-        if final.is_dir():
-            validate(final)
-            manifest = json.loads((final / "manifest.json").read_text(encoding="utf-8"))
-        else:
-            stage = Path(tempfile.mkdtemp(prefix=".building-", dir=generations))
+    # Bind the build to the exact CURRENT file observed before taking its
+    # snapshot. Keep the descriptor open to prevent inode reuse (A -> B -> A).
+    # A lost race retries from fresh inputs, usually hitting the new generation.
+    pointer = output / "CURRENT"
+    while True:
+        with ExitStack() as stack:
             try:
+                observed = stack.enter_context(pointer.open("r", encoding="utf-8"))
+            except FileNotFoundError:
+                observed = None
+            scratch = stack.enter_context(tempfile.TemporaryDirectory(prefix="dashboard-snapshot-"))
+            snapshot = Path(scratch) / "source.sqlite"
+            source = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            target = sqlite3.connect(snapshot)
+            try:
+                source.backup(target)
+            finally:
+                source.close()
+                target.close()
+            digest = hashlib.sha256(snapshot.read_bytes())
+            if note_index and note_index.exists():
+                index_bytes = note_index.read_bytes()
+                digest.update(index_bytes)
+                index_snapshot = Path(scratch) / "notes.json"
+                index_snapshot.write_bytes(index_bytes)
+            else:
+                index_snapshot = None
+            registry = []
+            if location_registry:
+                registry_bytes = location_registry.read_bytes()
+                digest.update(registry_bytes)
+                registry = json.loads(registry_bytes)
+            if vault_dir:
+                note_paths = _thread_note_paths(index_snapshot, vault_dir)
+                annotations = _manual_annotations(vault_dir, note_paths)
+                digest.update(json.dumps((note_paths, annotations), sort_keys=True).encode())
+            else:
+                note_paths = _thread_note_paths(index_snapshot, None)
+                annotations = {}
+            revision = digest.hexdigest()[:20]
+            generation_digest = digest.copy()
+            generation_digest.update(Path(__file__).read_bytes())
+            generation = f"{SCHEMA}-{GENERATOR}-{generation_digest.hexdigest()[:20]}"
+            final = generations / generation
+            stage = None
+            if final.is_dir():
+                validate(final)
+                manifest = json.loads((final / "manifest.json").read_text(encoding="utf-8"))
+            else:
+                stage = Path(tempfile.mkdtemp(prefix=".building-", dir=generations))
+                stack.callback(shutil.rmtree, stage, ignore_errors=True)
                 previous = None
-                pointer = output / "CURRENT"
-                if pointer.is_file():
-                    candidate = generations / pointer.read_text(encoding="utf-8").strip()
+                if observed is not None:
+                    candidate = generations / observed.read().strip()
                     if candidate.is_dir():
                         try:
                             validate(candidate)
                             previous = candidate
-                        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+                        except (OSError, ValueError, KeyError, TypeError):
                             pass
                 conn = sqlite3.connect(f"{snapshot.resolve().as_uri()}?mode=ro", uri=True)
                 conn.row_factory = sqlite3.Row
                 try:
-                    registry = json.loads(location_registry.read_text(encoding="utf-8")) if location_registry else []
-                    manifest = build(conn, stage, note_paths=note_paths, locations=registry, annotations=annotations, previous=previous)
+                    manifest = build(conn, stage, note_paths=note_paths, locations=registry,
+                                     annotations=annotations, previous=previous)
                 finally:
                     conn.close()
                 manifest["source_revision"] = revision
                 _json(stage / "manifest.json", manifest)
                 validate(stage)
-                stage.rename(final)
-                _fsync_directory(generations)
-            except Exception:
-                shutil.rmtree(stage, ignore_errors=True)
-                raise
-        pointer = output / ".CURRENT.tmp"
-        pointer.write_text(generation + "\n", encoding="utf-8")
-        with pointer.open("r+") as stream:
-            os.fsync(stream.fileno())
-        pointer.replace(output / "CURRENT")
-        _fsync_directory(output)
-    return manifest
+
+            # Only the comparison, installation and pointer switch need the
+            # directory's publication lock. Slow builds never block readers.
+            with (output / ".publish.lock").open("a+b") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                if observed is None:
+                    if pointer.exists():
+                        continue
+                elif not pointer.exists() or not os.path.samestat(os.fstat(observed.fileno()), pointer.stat()):
+                    continue
+                if stage is not None:
+                    if final.is_dir():
+                        # A peer may have installed the immutable files and
+                        # failed before switching CURRENT. Never replace them.
+                        validate(final)
+                        manifest = json.loads((final / "manifest.json").read_text(encoding="utf-8"))
+                    else:
+                        stage.rename(final)
+                        _fsync_directory(generations)
+                fd, name = tempfile.mkstemp(prefix=".CURRENT-", suffix=".tmp", dir=output)
+                pending = Path(name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        stream.write(generation + "\n")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    pending.replace(pointer)
+                    _fsync_directory(output)
+                finally:
+                    pending.unlink(missing_ok=True)
+                return manifest
 
 
 def search_read_model(output: Path, query: str, limit: int = 20) -> list[dict]:

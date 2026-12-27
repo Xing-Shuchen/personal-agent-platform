@@ -268,3 +268,84 @@ def test_canonical_inspector_is_read_only_and_whitelisted(tmp_path):
     with pytest.raises(ValueError, match="unsupported"):
         projector.inspect_canonical(db_path, "sqlite_master", "x")
     assert hashlib.sha256(db_path.read_bytes()).digest() == before
+
+
+def _publish_with_paused_build(db_path, output, ready, resume):
+    projector = load_runtime_module("dashboard_projector")
+    original = projector.build
+
+    def pause_once(*args, **kwargs):
+        result = original(*args, **kwargs)
+        projector.build = original
+        ready.set()
+        if not resume.wait(20):
+            raise RuntimeError("parent did not release the paused build")
+        return result
+
+    projector.build = pause_once
+    projector.publish(db_path, output)
+
+
+@pytest.mark.parametrize("same_snapshot", [False, True])
+def test_overlapping_processes_publish_latest_valid_snapshot(tmp_path, same_snapshot):
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    projector = load_runtime_module("dashboard_projector")
+    db_path, output = tmp_path / "source.sqlite", tmp_path / "dashboard"
+    fixture_db(db_path)
+    ready, resume = ctx.Event(), ctx.Event()
+    first = ctx.Process(target=_publish_with_paused_build, args=(db_path, output, ready, resume))
+    first.start()
+    try:
+        assert ready.wait(12), "first process failed to reach the build barrier"
+        if not same_snapshot:
+            conn = sqlite3.connect(db_path)
+            with conn:
+                conn.execute("INSERT INTO threads (id,title,status,priority,created_at,updated_at) "
+                             "VALUES ('t3','New data','active','high','2026-01-01','2026-01-01')")
+            conn.close()
+        expected = projector.publish(db_path, output)
+        selected = generation(output)
+    finally:
+        resume.set()
+        first.join(15)
+        if first.is_alive():
+            first.terminate()
+            first.join(5)
+    assert first.exitcode == 0
+    assert generation(output) == selected
+    projector.validate(selected)
+    assert json.loads((selected / "manifest.json").read_text())["thread_count"] == (2 if same_snapshot else 3)
+    assert expected["source_revision"] == json.loads((selected / "manifest.json").read_text())["source_revision"]
+    assert not list((output / "generations").glob(".building-*"))
+    assert not list(output.glob(".CURRENT*.tmp"))
+
+
+def test_failed_pointer_switch_preserves_current_and_cached_retry(tmp_path, monkeypatch):
+    projector = load_runtime_module("dashboard_projector")
+    db_path, output = tmp_path / "source.sqlite", tmp_path / "dashboard"
+    fixture_db(db_path)
+    projector.publish(db_path, output)
+    previous = generation(output)
+    conn = sqlite3.connect(db_path)
+    with conn:
+        conn.execute("UPDATE threads SET title='Updated title' WHERE id='t1'")
+    conn.close()
+    replace = Path.replace
+
+    def interrupt(self, target):
+        if target == output / "CURRENT":
+            raise OSError("pointer unavailable")
+        return replace(self, target)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "replace", interrupt)
+        with pytest.raises(OSError, match="pointer unavailable"):
+            projector.publish(db_path, output)
+    assert generation(output) == previous
+    assert not list(output.glob(".CURRENT*.tmp"))
+    assert not list((output / "generations").glob(".building-*"))
+    projector.publish(db_path, output)
+    assert generation(output) != previous
+    projector.validate(generation(output))
